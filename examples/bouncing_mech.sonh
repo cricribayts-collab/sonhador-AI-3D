@@ -1,0 +1,28 @@
+# Bouncing Mechanical Assembly Scene
+scene duration=5.0 fps=24 bg=(0.06, 0.05, 0.08) floor=true
+
+# Main Bouncing Mechanical Assembly with Cut Boolean and Deformers
+mech_core = torus(1.2, 0.4, 32, 16) | bevel(0.05) | cut(sphere(0.9, 24)) | twist(30, "y") | bend(15, "x") | mat("mech_mat", color=(0.9, 0.5, 0.15), metallic=0.85, roughness=0.2) | ground()
+
+# Apply Bounce Physics Simulation
+bounce_physics(mech_core, gravity=9.8, restitution=0.8, floor=0.0, vel=(0.0, 5.0, 0.0))
+
+# Radial Pattern of Connector Studs
+studs = cyl(0.15, 0.6, 16) | pattern_radial(6, 1.8, "y") | mat("stud_mat", color=(0.2, 0.7, 0.9), metallic=0.9, roughness=0.15) | move(0, 0.8, 0)
+
+# 3D Embossed Title Text
+title_text = text3d("SONHADOR", 0.6, 0.12) | center() | mat("text_mat", color=(1.0, 0.9, 0.2), emissive=(1.5, 1.2, 0.2), roughness=0.2) | move(0, 3.2, 0)
+
+# Continuous Spin Animation for Studs
+spin(studs, axis=(0, 1, 0), speed=60)
+
+# Studio Camera & Lighting
+camera {
+    pos=(0.0, 3.5, 6.5)
+    target=(0, 1.2, 0)
+    fov=40
+    orbit=20
+}
+
+light key kind="directional" pos=(4, 7, 5) dir=(-0.4, -1.0, -0.5) color=(1.0, 0.95, 0.9) intensity=1.4 shadow=true
+light rim kind="point" pos=(-4, 3, -3) color=(0.2, 0.8, 1.0) intensity=1.0

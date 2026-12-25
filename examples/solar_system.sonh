@@ -1,0 +1,38 @@
+# Solar System Animation Scene
+scene duration=8.0 fps=24 bg=(0.01, 0.02, 0.04) floor=false
+
+# Glowing Sun at Center
+sun = sphere(1.5, 32) | mat("sun_mat", color=(1.0, 0.6, 0.1), emissive=(3.0, 1.8, 0.2), roughness=0.1)
+
+# Inner Planet (Earth-like) with Orbit Motion
+planet1 = sphere(0.4, 24) | mat("planet1_mat", color=(0.2, 0.5, 0.9), metallic=0.3, roughness=0.4)
+orbit(planet1, center=(0, 0, 0), radius=3.5, speed=45, phase=0)
+
+# Ringed Gas Giant (Torus) with Orbit Motion
+gas_giant = sphere(0.9, 28) | mat("giant_mat", color=(0.9, 0.7, 0.4), metallic=0.2, roughness=0.5)
+planet_ring = torus(1.5, 0.15, 32, 16) | rot(75, 0, 15) | mat("ring_mat", color=(0.8, 0.75, 0.6), metallic=0.6, roughness=0.3)
+parent(planet_ring, gas_giant)
+orbit(gas_giant, center=(0, 0, 0), radius=6.5, speed=25, phase=120)
+
+# Orbiting Moon (parented to planet1)
+moon = sphere(0.12, 16) | mat("moon_mat", color=(0.7, 0.7, 0.7), roughness=0.8) | move(0.8, 0, 0)
+parent(moon, planet1)
+
+# Sparkle Particle Swarm (Stardust)
+particles stardust kind="sparkle" origin=(0, 0, 0) count=120 size=0.03 speed=0.5 gravity=0.0 color=(0.9, 0.95, 1.0) emissive=(1.0, 1.0, 1.0)
+
+# Smooth Spinning Motions
+spin(sun, axis=(0, 1, 0), speed=15)
+spin(planet1, axis=(0, 1, 0), speed=120)
+spin(gas_giant, axis=(0, 1, 0), speed=90)
+
+# Dynamic Cinematic Camera
+camera {
+    pos=(0.0, 6.0, 10.0)
+    target=(0, 0, 0)
+    fov=45
+    orbit=15
+}
+
+light sun_light kind="point" pos=(0, 0, 0) color=(1.0, 0.95, 0.85) intensity=3.0 shadow=true
+light ambient kind="directional" pos=(5, 5, 5) color=(0.1, 0.15, 0.25) intensity=0.4

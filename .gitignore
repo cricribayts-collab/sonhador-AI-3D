@@ -1,0 +1,23 @@
+# Build artifacts & local executable
+/target/
+*.exe
+*.pdb
+
+# Local machine-specific Cargo config
+.cargo/config.toml
+
+# Large generated media/exports (keep lightweight storyboard/quad PNGs if desired)
+demos/*.mp4
+demos/*.webm
+demos/*.gif
+demos/*.glb
+demos/*.stl
+demos/*.obj
+demos/*.mtl
+demos/*.svg
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,39 @@
+# Rigged Robotic Arm Scene with Analytic 2-Bone IK
+scene duration=4.0 fps=24 bg=(0.04, 0.06, 0.10) floor=true
+
+# Base Mount
+base = cyl(0.85, 0.4, 32) | bevel(0.06, "top_rim") | mat("base_mat", color=(0.20, 0.23, 0.28), metallic=0.8, roughness=0.3) | ground()
+
+# Animated Target Orb for 2-Bone IK Tracking
+target_orb = sphere(0.22, 20) | mat("target_mat", color=(1.0, 0.25, 0.45), emissive=(2.2, 0.35, 0.6), roughness=0.15)
+anim target_orb loop=loop {
+    0.0s -> pos=(1.2, 1.9, 0.5) ease=ease_in_out
+    1.0s -> pos=(0.4, 2.2, 1.1) ease=ease_in_out
+    2.0s -> pos=(-1.1, 1.7, 0.4) ease=ease_in_out
+    3.0s -> pos=(0.2, 1.2, 1.2) ease=ease_in_out
+    4.0s -> pos=(1.2, 1.9, 0.5)
+}
+
+# Multi-segment Lofted Robotic Arm Mesh (smooth elbow bending from y=0.4 to y=2.4)
+arm_mesh = loft([(0.4, 0.24, 0.24), (0.7, 0.21, 0.21), (1.0, 0.19, 0.19), (1.35, 0.17, 0.17), (1.45, 0.20, 0.20), (1.75, 0.15, 0.15), (2.05, 0.13, 0.13), (2.4, 0.09, 0.09)], 24) | mat("arm_mat", color=(0.86, 0.90, 0.95), metallic=0.88, roughness=0.22)
+
+# 2-Bone Skeleton Rig & Inverse Kinematics (IK)
+rig arm_rig {
+    bone upper parent=none pos=(0, 0.4, 0) length=1.0
+    bone lower parent=upper pos=(0, 1.0, 0) length=1.0
+    ik lower target=target_orb pole=(0, 1.6, 2.0)
+}
+
+# Automatically skin the arm mesh to the 2-bone skeleton!
+bind(arm_mesh, arm_rig)
+
+# Studio Camera & Lighting
+camera {
+    pos=(3.8, 2.6, 4.4)
+    target=(0, 1.3, 0.3)
+    fov=44
+    orbit=15
+}
+
+light key kind="directional" pos=(5, 8, 4) dir=(-0.5, -1.0, -0.4) color=(1.0, 0.96, 0.9) intensity=1.5 shadow=true
+light fill kind="point" pos=(-3, 4, -2) color=(0.3, 0.7, 1.0) intensity=0.9

@@ -1,0 +1,75 @@
+# Robot Wave Animation Scene
+scene duration=4.0 fps=24 bg=(0.03, 0.05, 0.09) floor=true
+
+# Base Pedestal
+pedestal = cyl(1.4, 0.28, 32) | bevel(0.06, "top_rim") | mat("base_mat", color=(0.15, 0.18, 0.24), metallic=0.75, roughness=0.3) | ground()
+
+# Beveled Torso & Chest Core
+torso = box(1.1, 1.4, 0.72) | bevel(0.09) | mat("torso_mat", color=(0.86, 0.90, 0.95), metallic=0.82, roughness=0.22) | on(pedestal)
+chest_core = cyl(0.2, 0.08, 24) | rot(90, 0, 0) | mat("core_mat", color=(0.1, 0.85, 1.0), emissive=(0.2, 1.6, 2.2), roughness=0.1) | move(0, 1.15, 0.36)
+
+# Subdivided Head with Neon Visor
+head = sphere(0.52, 24) | subdiv(1) | mat("head_mat", color=(0.18, 0.21, 0.28), metallic=0.8, roughness=0.24) | move(0, 2.22, 0)
+visor = box(0.72, 0.18, 0.26) | bevel(0.03) | mat("visor_mat", color=(0.0, 0.95, 1.0), emissive=(0.1, 2.2, 2.5), roughness=0.1) | move(0, 2.26, 0.36)
+
+# Articulated Left Arm (Waving smoothly around shoulder & elbow pivots!)
+shoulder_l = sphere(0.22, 16) | mat("joint_mat", color=(0.25, 0.28, 0.35), metallic=0.9, roughness=0.2) | move(-0.75, 1.45, 0)
+arm_upper_l = capsule(0.11, 0.55, 16) | rot(0, 0, -45) | mat("arm_mat", color=(0.82, 0.86, 0.92), metallic=0.85, roughness=0.22) | move(-1.02, 1.72, 0)
+elbow_l = sphere(0.14, 14) | mat("joint_mat", color=(0.25, 0.28, 0.35), metallic=0.9, roughness=0.2) | move(-1.28, 1.98, 0)
+arm_lower_l = capsule(0.095, 0.55, 16) | mat("arm_mat", color=(0.86, 0.90, 0.96), metallic=0.85, roughness=0.22) | move(-1.28, 2.38, 0)
+
+# Right Arm (Resting at side)
+shoulder_r = sphere(0.22, 16) | mat("joint_mat", color=(0.25, 0.28, 0.35), metallic=0.9, roughness=0.2) | move(0.75, 1.45, 0)
+arm_r = capsule(0.11, 0.95, 16) | rot(0, 0, 12) | mat("arm_mat", color=(0.82, 0.86, 0.92), metallic=0.85, roughness=0.22) | move(0.92, 0.98, 0)
+
+# Hierarchy & Pivots
+parent(chest_core, torso)
+parent(visor, head)
+parent(head, torso)
+parent(arm_lower_l, elbow_l)
+parent(elbow_l, arm_upper_l)
+parent(arm_upper_l, shoulder_l)
+parent(shoulder_l, torso)
+parent(arm_r, shoulder_r)
+parent(shoulder_r, torso)
+parent(torso, pedestal)
+
+pivot(head, 0, 1.75, 0)
+pivot(shoulder_l, -0.75, 1.45, 0)
+pivot(elbow_l, -1.28, 1.98, 0)
+
+# Smooth Waving Animation with Spring Ease
+anim elbow_l loop=loop {
+    0.0s -> rot=(0, 0, -28) ease=ease_in_out
+    0.5s -> rot=(0, 0, 28) ease=ease_in_out
+    1.0s -> rot=(0, 0, -28) ease=ease_in_out
+    1.5s -> rot=(0, 0, 28) ease=ease_in_out
+    2.0s -> rot=(0, 0, -28) ease=ease_in_out
+    2.5s -> rot=(0, 0, 28) ease=ease_in_out
+    3.0s -> rot=(0, 0, -28) ease=ease_in_out
+    3.5s -> rot=(0, 0, 28) ease=ease_in_out
+    4.0s -> rot=(0, 0, -28)
+}
+
+anim shoulder_l loop=loop {
+    0.0s -> rot=(0, 0, -8) ease=spring
+    2.0s -> rot=(0, 0, 12) ease=spring
+    4.0s -> rot=(0, 0, -8)
+}
+
+anim head loop=loop {
+    0.0s -> rot=(0, -18, 0) ease=ease_in_out
+    2.0s -> rot=(6, 18, 0) ease=spring
+    4.0s -> rot=(0, -18, 0)
+}
+
+# Studio Camera & Lighting
+camera {
+    pos=(3.8, 2.5, 4.6)
+    target=(0, 1.35, 0)
+    fov=42
+    orbit=22
+}
+
+light key kind="directional" pos=(5, 8, 5) dir=(-0.5, -1.0, -0.4) color=(1.0, 0.96, 0.9) intensity=1.5 shadow=true
+light fill kind="point" pos=(-4, 4, 3) color=(0.3, 0.65, 1.0) intensity=0.9
