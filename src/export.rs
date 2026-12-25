@@ -882,6 +882,22 @@ fn append_mesh_to_gltf(
     attributes.insert("NORMAL".to_string(), nrm_acc);
     attributes.insert("TEXCOORD_0".to_string(), uv_acc);
 
+    if mesh.colors.len() == vcount {
+        let colors: Vec<[f32; 3]> = mesh
+            .colors
+            .iter()
+            .map(|&c| {
+                [
+                    finite_f32(c[0], 1.0).clamp(0.0, 1.0),
+                    finite_f32(c[1], 1.0).clamp(0.0, 1.0),
+                    finite_f32(c[2], 1.0).clamp(0.0, 1.0),
+                ]
+            })
+            .collect();
+        let col_acc = bin.push_vec3(&colors, Some(TARGET_ARRAY_BUFFER), false);
+        attributes.insert("COLOR_0".to_string(), col_acc);
+    }
+
     if joint_count > 0 && mesh.joints.len() == vcount && mesh.weights.len() == vcount {
         let max_j = (joint_count - 1) as u16;
         let joints: Vec<[u16; 4]> = mesh
@@ -2721,5 +2737,57 @@ mod tests {
         export_glb(&scene, &glb_path).expect("export_glb should succeed");
         let glb_bytes = std::fs::read(&glb_path).unwrap();
         assert_eq!(&glb_bytes[0..4], b"glTF");
+    }
+
+    #[test]
+    fn glb_exports_color_0_attribute_for_voxel_mesh() {
+        let voxel_mesh = crate::primitives::make_voxels(
+            &[
+                (0, 0, 0, [0.9, 0.2, 0.1]),
+                (1, 0, 0, [0.1, 0.6, 0.95]),
+            ],
+            0.5,
+            0.05,
+        );
+        let expected_vcount = voxel_mesh.positions.len();
+        assert!(expected_vcount > 0);
+        assert_eq!(voxel_mesh.colors.len(), expected_vcount);
+
+        let mut scene = Scene::new();
+        scene.upsert_node(SceneNode {
+            name: "voxels".to_string(),
+            parent: None,
+            transform: Transform::default(),
+            mesh: Some(voxel_mesh),
+            armature: None,
+            anim: NodeAnimation::default(),
+            visible: true,
+        });
+        scene.upsert_node(SceneNode {
+            name: "plain_cube".to_string(),
+            parent: None,
+            transform: Transform::default(),
+            mesh: Some(make_unit_cube(Material::default())),
+            armature: None,
+            anim: NodeAnimation::default(),
+            visible: true,
+        });
+
+        let bytes = encode_glb_bytes(&scene).expect("encode_glb_bytes should succeed");
+        let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&bytes[20..20 + json_len]).expect("GLB JSON must parse");
+
+        let vox_attrs = &parsed["meshes"][0]["primitives"][0]["attributes"];
+        let col_acc_idx = vox_attrs["COLOR_0"]
+            .as_u64()
+            .expect("voxel mesh must export COLOR_0 attribute") as usize;
+        let col_acc = &parsed["accessors"][col_acc_idx];
+        assert_eq!(col_acc["type"], "VEC3");
+        assert_eq!(col_acc["componentType"], COMP_FLOAT);
+        assert_eq!(col_acc["count"], expected_vcount);
+
+        let plain_attrs = &parsed["meshes"][1]["primitives"][0]["attributes"];
+        assert!(plain_attrs.get("COLOR_0").is_none());
     }
 }

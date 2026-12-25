@@ -1,7 +1,7 @@
-use crate::math::Aabb;
-use crate::mesh::Material;
+use crate::math::{fbm3, Aabb};
+use crate::mesh::{Material, ProceduralPattern};
 use crate::scene::{EvaluatedCamera, EvaluatedLight, EvaluatedScene, LightKind, Scene};
-use glam::{Mat3, Vec2, Vec3};
+use glam::{Mat3, Quat, Vec2, Vec3};
 use rayon::prelude::*;
 use std::f32::consts::{FRAC_1_PI, PI};
 use std::fs::File;
@@ -311,6 +311,29 @@ pub fn render_storyboard(
     tile_h: u32,
 ) -> ImageBuffer {
     let frame_count = frames.max(1);
+    let duration = scene.duration.max(0.0);
+    let times: Vec<f32> = (0..frame_count)
+        .map(|idx| {
+            if frame_count == 1 {
+                0.0
+            } else {
+                duration * (idx as f32 / (frame_count - 1) as f32)
+            }
+        })
+        .collect();
+    render_storyboard_times(scene, &times, cols, tile_w, tile_h)
+}
+
+pub fn render_storyboard_times(
+    scene: &Scene,
+    times: &[f32],
+    cols: usize,
+    tile_w: u32,
+    tile_h: u32,
+) -> ImageBuffer {
+    let fallback = [0.0f32];
+    let ts = if times.is_empty() { &fallback[..] } else { times };
+    let frame_count = ts.len();
     let col_count = cols.max(1).min(frame_count);
     let row_count = frame_count.div_ceil(col_count);
     let tw = tile_w.max(16);
@@ -318,7 +341,6 @@ pub fn render_storyboard(
     let out_w = (col_count as u32).saturating_mul(tw);
     let out_h = (row_count as u32).saturating_mul(th);
 
-    let duration = scene.duration.max(0.0);
     let tile_cfg = RenderConfig {
         width: tw,
         height: th,
@@ -328,14 +350,10 @@ pub fn render_storyboard(
         wireframe: false,
     };
 
-    let tiles: Vec<(usize, f32, ImageBuffer)> = (0..frame_count)
-        .into_par_iter()
-        .map(|idx| {
-            let t = if frame_count == 1 {
-                0.0
-            } else {
-                duration * (idx as f32 / (frame_count - 1) as f32)
-            };
+    let tiles: Vec<(usize, f32, ImageBuffer)> = ts
+        .par_iter()
+        .enumerate()
+        .map(|(idx, &t)| {
             let img = render_frame(scene, t, &tile_cfg);
             (idx, t, img)
         })
@@ -579,8 +597,23 @@ struct ViewCamera {
     proj: Projection,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct FrustumPlane {
+    normal: Vec3,
+    d: f32,
+}
+
 impl ViewCamera {
     fn build_basis(eye: Vec3, target: Vec3, up_hint: Vec3) -> (Vec3, Vec3, Vec3) {
+        Self::build_basis_with_roll(eye, target, up_hint, 0.0)
+    }
+
+    fn build_basis_with_roll(
+        eye: Vec3,
+        target: Vec3,
+        up_hint: Vec3,
+        roll_deg: f32,
+    ) -> (Vec3, Vec3, Vec3) {
         let fwd_raw = target - eye;
         let forward = if fwd_raw.length_squared() > 1e-8 {
             fwd_raw.normalize()
@@ -592,7 +625,7 @@ impl ViewCamera {
         } else {
             Vec3::Y
         };
-        let up_safe = if forward.dot(hint_raw).abs() > 0.998 {
+        let mut up_safe = if forward.dot(hint_raw).abs() > 0.998 {
             if forward.y.abs() < 0.9 {
                 Vec3::Y
             } else {
@@ -601,9 +634,55 @@ impl ViewCamera {
         } else {
             hint_raw
         };
+        if roll_deg.abs() > 1e-5 {
+            let rotated = Quat::from_axis_angle(forward, roll_deg.to_radians()) * up_safe;
+            if rotated.length_squared() > 1e-8 {
+                up_safe = rotated.normalize();
+            }
+        }
         let right = forward.cross(up_safe).normalize_or_zero();
         let up = right.cross(forward).normalize_or_zero();
         (right, up, forward)
+    }
+
+    fn frustum_planes(&self) -> [FrustumPlane; 6] {
+        let near = self.near();
+        let far = self.far();
+        let make = |normal: Vec3, point: Vec3| -> FrustumPlane {
+            let n = normal.normalize_or_zero();
+            FrustumPlane {
+                normal: n,
+                d: -n.dot(point),
+            }
+        };
+        let near_p = make(self.forward, self.eye + self.forward * near);
+        let far_p = make(-self.forward, self.eye + self.forward * far);
+        match self.proj {
+            Projection::Perspective {
+                tan_half_x,
+                tan_half_y,
+                ..
+            } => [
+                near_p,
+                far_p,
+                make(self.right + self.forward * tan_half_x, self.eye),
+                make(-self.right + self.forward * tan_half_x, self.eye),
+                make(self.up + self.forward * tan_half_y, self.eye),
+                make(-self.up + self.forward * tan_half_y, self.eye),
+            ],
+            Projection::Ortho {
+                half_width,
+                half_height,
+                ..
+            } => [
+                near_p,
+                far_p,
+                make(self.right, self.eye - self.right * half_width),
+                make(-self.right, self.eye + self.right * half_width),
+                make(self.up, self.eye - self.up * half_height),
+                make(-self.up, self.eye + self.up * half_height),
+            ],
+        }
     }
 
     fn from_evaluated(cam: &EvaluatedCamera, width: u32, height: u32) -> Self {
@@ -611,7 +690,8 @@ impl ViewCamera {
         let fov_rad = cam.fov_deg.clamp(5.0, 150.0).to_radians();
         let tan_half_y = (fov_rad * 0.5).tan();
         let tan_half_x = tan_half_y * aspect;
-        let (right, up, forward) = Self::build_basis(cam.position, cam.target, cam.up);
+        let (right, up, forward) =
+            Self::build_basis_with_roll(cam.position, cam.target, cam.up, cam.roll_deg);
         Self {
             eye: cam.position,
             right,
@@ -1045,6 +1125,8 @@ struct GBufferPixel {
     flags: u8,
     /// Wireframe edge blend factor (0..255) for meshes, or floor fade factor (0..255) for floor.
     aux: u8,
+    /// MagicaVoxel micro-bevel seam rim glint weight (0..255).
+    seam_glint: u8,
 }
 
 impl Default for GBufferPixel {
@@ -1059,6 +1141,7 @@ impl Default for GBufferPixel {
             roughness: 0.5,
             flags: FLAG_SKY,
             aux: 0,
+            seam_glint: 0,
         }
     }
 }
@@ -1069,6 +1152,7 @@ struct ClipVert {
     world_pos: Vec3,
     world_norm: Vec3,
     uv: Vec2,
+    color: Vec3,
 }
 
 struct ScreenTri<'a> {
@@ -1091,6 +1175,13 @@ struct ScreenTri<'a> {
     uv0_w: Vec2,
     uv1_w: Vec2,
     uv2_w: Vec2,
+    c0_w: Vec3,
+    c1_w: Vec3,
+    c2_w: Vec3,
+    duvw_dx: Vec2,
+    duvw_dy: Vec2,
+    dinvw_dx: f32,
+    dinvw_dy: f32,
     inv_len01: f32,
     inv_len12: f32,
     inv_len20: f32,
@@ -1105,6 +1196,36 @@ struct ScreenTri<'a> {
 #[inline]
 fn edge_fn(a: Vec2, b: Vec2, p: Vec2) -> f32 {
     (p.x - a.x) * (b.y - a.y) - (p.y - a.y) * (b.x - a.x)
+}
+
+#[inline]
+fn aabb_outside_frustum(bbox: &Aabb, planes: &[FrustumPlane; 6], margin: f32) -> bool {
+    if !bbox.is_valid() {
+        return false;
+    }
+    let corners = [
+        Vec3::new(bbox.min.x, bbox.min.y, bbox.min.z),
+        Vec3::new(bbox.max.x, bbox.min.y, bbox.min.z),
+        Vec3::new(bbox.min.x, bbox.max.y, bbox.min.z),
+        Vec3::new(bbox.max.x, bbox.max.y, bbox.min.z),
+        Vec3::new(bbox.min.x, bbox.min.y, bbox.max.z),
+        Vec3::new(bbox.max.x, bbox.min.y, bbox.max.z),
+        Vec3::new(bbox.min.x, bbox.max.y, bbox.max.z),
+        Vec3::new(bbox.max.x, bbox.max.y, bbox.max.z),
+    ];
+    for plane in planes {
+        let mut all_out = true;
+        for c in corners {
+            if plane.normal.dot(c) + plane.d >= -margin {
+                all_out = false;
+                break;
+            }
+        }
+        if all_out {
+            return true;
+        }
+    }
+    false
 }
 
 /// Sutherland-Hodgman clip of a triangle against the camera near plane `view_pos.z >= near`.
@@ -1131,6 +1252,7 @@ fn clip_near_plane(tri: [ClipVert; 3], near: f32) -> ([ClipVert; 4], usize) {
                 world_pos: prev.world_pos.lerp(cur.world_pos, t),
                 world_norm: prev.world_norm.lerp(cur.world_norm, t).normalize_or_zero(),
                 uv: prev.uv.lerp(cur.uv, t),
+                color: prev.color.lerp(cur.color, t),
             };
             count += 1;
         }
@@ -1153,6 +1275,7 @@ fn collect_screen_tris<'a>(
     let fh = rh as f32;
     let near = cam.near();
     let far = cam.far();
+    let frustum = cam.frustum_planes();
 
     let mut opaque = Vec::new();
     let mut transparent = Vec::new();
@@ -1162,12 +1285,16 @@ fn collect_screen_tris<'a>(
         if opacity <= 0.002 {
             continue;
         }
+        if aabb_outside_frustum(&inst.world_bbox, &frustum, 0.15) {
+            continue;
+        }
         let is_transparent = opacity < 0.998;
         let mesh = &inst.mesh;
         let vcount = mesh.positions.len();
         if vcount == 0 || mesh.indices.is_empty() {
             continue;
         }
+        let has_colors = !mesh.colors.is_empty();
 
         let m = inst.world_matrix;
         let det = m.determinant();
@@ -1222,6 +1349,22 @@ fn collect_screen_tris<'a>(
             let uvb = mesh.uvs.get(ib).copied().unwrap_or(Vec2::ZERO);
             let uvc = mesh.uvs.get(ic).copied().unwrap_or(Vec2::ZERO);
 
+            let ca = if has_colors {
+                mesh.colors.get(ia).map(|&col| Vec3::from(col)).unwrap_or(Vec3::ONE)
+            } else {
+                Vec3::ONE
+            };
+            let cb = if has_colors {
+                mesh.colors.get(ib).map(|&col| Vec3::from(col)).unwrap_or(Vec3::ONE)
+            } else {
+                Vec3::ONE
+            };
+            let cc = if has_colors {
+                mesh.colors.get(ic).map(|&col| Vec3::from(col)).unwrap_or(Vec3::ONE)
+            } else {
+                Vec3::ONE
+            };
+
             let (clipped, count) = clip_near_plane(
                 [
                     ClipVert {
@@ -1229,18 +1372,21 @@ fn collect_screen_tris<'a>(
                         world_pos: pa,
                         world_norm: na,
                         uv: uva,
+                        color: ca,
                     },
                     ClipVert {
                         view_pos: vb,
                         world_pos: pb,
                         world_norm: nb,
                         uv: uvb,
+                        color: cb,
                     },
                     ClipVert {
                         view_pos: vc,
                         world_pos: pc,
                         world_norm: nc,
                         uv: uvc,
+                        color: cc,
                     },
                 ],
                 near,
@@ -1289,6 +1435,23 @@ fn collect_screen_tris<'a>(
                     continue;
                 }
 
+                let inv_area = 1.0 / area;
+                let uv0_w = c0.uv * iw0;
+                let uv1_w = c1.uv * iw1;
+                let uv2_w = c2.uv * iw2;
+
+                let dw0_dx = (s2.y - s1.y) * inv_area;
+                let dw1_dx = (s0.y - s2.y) * inv_area;
+                let dw2_dx = (s1.y - s0.y) * inv_area;
+                let dw0_dy = (s1.x - s2.x) * inv_area;
+                let dw1_dy = (s2.x - s0.x) * inv_area;
+                let dw2_dy = (s0.x - s1.x) * inv_area;
+
+                let duvw_dx = uv0_w * dw0_dx + uv1_w * dw1_dx + uv2_w * dw2_dx;
+                let duvw_dy = uv0_w * dw0_dy + uv1_w * dw1_dy + uv2_w * dw2_dy;
+                let dinvw_dx = iw0 * dw0_dx + iw1 * dw1_dx + iw2 * dw2_dx;
+                let dinvw_dy = iw0 * dw0_dy + iw1 * dw1_dy + iw2 * dw2_dy;
+
                 let len01 = (s1 - s0).length().max(1e-4);
                 let len12 = (s2 - s1).length().max(1e-4);
                 let len20 = (s0 - s2).length().max(1e-4);
@@ -1297,7 +1460,7 @@ fn collect_screen_tris<'a>(
                     s0,
                     s1,
                     s2,
-                    inv_area: 1.0 / area,
+                    inv_area,
                     inv_w0: iw0,
                     inv_w1: iw1,
                     inv_w2: iw2,
@@ -1310,9 +1473,16 @@ fn collect_screen_tris<'a>(
                     n0_w: c0.world_norm * iw0,
                     n1_w: c1.world_norm * iw1,
                     n2_w: c2.world_norm * iw2,
-                    uv0_w: c0.uv * iw0,
-                    uv1_w: c1.uv * iw1,
-                    uv2_w: c2.uv * iw2,
+                    uv0_w,
+                    uv1_w,
+                    uv2_w,
+                    c0_w: c0.color * iw0,
+                    c1_w: c1.color * iw1,
+                    c2_w: c2.color * iw2,
+                    duvw_dx,
+                    duvw_dy,
+                    dinvw_dx,
+                    dinvw_dy,
                     inv_len01: 1.0 / len01,
                     inv_len12: 1.0 / len12,
                     inv_len20: 1.0 / len20,
@@ -1389,7 +1559,6 @@ fn render_with_camera_and_shadow(
                 let mat = tri.material;
                 let emissive = Vec3::from(mat.emissive);
                 let metallic = mat.metallic.clamp(0.0, 1.0);
-                let roughness = mat.roughness.clamp(0.045, 1.0);
 
                 for py in ys..=ye {
                     let local_row = (py - band_y0) as usize * (rw as usize);
@@ -1433,7 +1602,17 @@ fn render_with_camera_and_shadow(
                         let world_norm = (tri.n0_w * w0 + tri.n1_w * w1 + tri.n2_w * w2)
                             .normalize_or_zero();
                         let uv = (tri.uv0_w * w0 + tri.uv1_w * w1 + tri.uv2_w * w2) * rec_w;
-                        let albedo = mat.sample_albedo(uv, world_pos);
+                        let vertex_color =
+                            (tri.c0_w * w0 + tri.c1_w * w1 + tri.c2_w * w2) * rec_w;
+                        let uv_fp = if mat.voxel_seam {
+                            let duv_dx = (tri.duvw_dx - uv * tri.dinvw_dx) * rec_w;
+                            let duv_dy = (tri.duvw_dy - uv * tri.dinvw_dy) * rec_w;
+                            duv_dx.length().max(duv_dy.length())
+                        } else {
+                            0.0
+                        };
+                        let (albedo, world_norm, roughness, seam_glint) =
+                            eval_surface_material(mat, uv, world_pos, world_norm, vertex_color, uv_fp);
 
                         let aux = if draw_wire {
                             let d0 = e0 * tri.inv_len12;
@@ -1459,6 +1638,7 @@ fn render_with_camera_and_shadow(
                             roughness,
                             flags: FLAG_MESH,
                             aux,
+                            seam_glint: (seam_glint * 255.0).clamp(0.0, 255.0) as u8,
                         };
                     }
                 }
@@ -1532,6 +1712,7 @@ fn render_with_camera_and_shadow(
                         roughness: 0.72,
                         flags: FLAG_FLOOR,
                         aux: (fade * 255.0).clamp(0.0, 255.0) as u8,
+                        seam_glint: 0,
                     };
                 }
             });
@@ -1599,13 +1780,12 @@ fn render_with_camera_and_shadow(
         None
     };
 
-    // Key light direction for subtle studio sky glow & specular softbox reflection.
-    let key_dir = eval
-        .lights
-        .iter()
-        .find(|l| l.kind == LightKind::Directional)
+    // Key light direction & intensity for subtle sky glow & specular softbox reflection.
+    let key_light = eval.lights.iter().find(|l| l.kind == LightKind::Directional);
+    let key_dir = key_light
         .map(|l| (-l.direction).normalize_or_zero())
         .unwrap_or_else(|| Vec3::new(0.5, 0.8, 0.45).normalize());
+    let key_intensity = key_light.map(|l| l.intensity.max(0.0)).unwrap_or(0.0);
     let ortho_horizon_y = if show_ortho_horizon && eval.show_floor {
         cam.ortho_floor_y_pixel(fh)
     } else {
@@ -1628,7 +1808,7 @@ fn render_with_camera_and_shadow(
                 let (ro, rd) = cam.pixel_ray(fx, fy, fw, fh);
 
                 if g.flags == FLAG_SKY {
-                    let mut sky = sample_sky_gradient(eval.background, rd, key_dir);
+                    let mut sky = sample_sky_gradient(eval, rd, key_dir, key_intensity);
                     if on_horizon {
                         sky = sky.lerp(eval.background * 2.2 + Vec3::new(0.18, 0.22, 0.28), 0.55);
                     }
@@ -1642,6 +1822,7 @@ fn render_with_camera_and_shadow(
                 } else {
                     -rd
                 };
+                let seam_glint = g.seam_glint as f32 / 255.0;
 
                 let mut color = shade_pbr(
                     g.world_pos,
@@ -1651,15 +1832,19 @@ fn render_with_camera_and_shadow(
                     g.metallic,
                     g.roughness,
                     g.emissive,
+                    seam_glint,
                     ao,
                     eval,
                     shadow_map,
                     key_dir,
+                    key_intensity,
                 );
+
+                color = apply_fog(color, g.world_pos, cam.eye, g.emissive, eval);
 
                 if g.flags == FLAG_FLOOR {
                     let fade = g.aux as f32 / 255.0;
-                    let sky = sample_sky_gradient(eval.background, rd, key_dir);
+                    let sky = sample_sky_gradient(eval, rd, key_dir, key_intensity);
                     color = sky.lerp(color, fade);
                 } else if draw_wire && g.aux > 0 {
                     let wire_t = (g.aux as f32 / 255.0) * 0.85;
@@ -1683,7 +1868,6 @@ fn render_with_camera_and_shadow(
             let opacity = mat.opacity.clamp(0.0, 1.0);
             let emissive = Vec3::from(mat.emissive);
             let metallic = mat.metallic.clamp(0.0, 1.0);
-            let roughness = mat.roughness.clamp(0.045, 1.0);
 
             for py in tri.y_min..=tri.y_max {
                 let row_off = (py as usize) * (rw as usize);
@@ -1726,7 +1910,17 @@ fn render_with_camera_and_shadow(
                     let world_norm =
                         (tri.n0_w * w0 + tri.n1_w * w1 + tri.n2_w * w2).normalize_or_zero();
                     let uv = (tri.uv0_w * w0 + tri.uv1_w * w1 + tri.uv2_w * w2) * rec_w;
-                    let albedo = mat.sample_albedo(uv, world_pos);
+                    let vertex_color =
+                        (tri.c0_w * w0 + tri.c1_w * w1 + tri.c2_w * w2) * rec_w;
+                    let uv_fp = if mat.voxel_seam {
+                        let duv_dx = (tri.duvw_dx - uv * tri.dinvw_dx) * rec_w;
+                        let duv_dy = (tri.duvw_dy - uv * tri.dinvw_dy) * rec_w;
+                        duv_dx.length().max(duv_dy.length())
+                    } else {
+                        0.0
+                    };
+                    let (albedo, world_norm, roughness, seam_glint) =
+                        eval_surface_material(mat, uv, world_pos, world_norm, vertex_color, uv_fp);
 
                     let (ro, rd) = cam.pixel_ray(px as f32 + 0.5, fy, fw, fh);
                     let view_dir = if cam.is_perspective() {
@@ -1743,11 +1937,14 @@ fn render_with_camera_and_shadow(
                         metallic,
                         roughness,
                         emissive,
+                        seam_glint,
                         1.0,
                         eval,
                         shadow_map,
                         key_dir,
+                        key_intensity,
                     );
+                    src = apply_fog(src, world_pos, cam.eye, emissive, eval);
 
                     // Subtle Fresnel rim boost on translucent glass-like materials.
                     let fresnel = (1.0 - world_norm.dot(view_dir).max(0.0)).powi(3);
@@ -1767,14 +1964,14 @@ fn render_with_camera_and_shadow(
         }
     }
 
-    // 6. Linear HDR SSAA box-downsample + ACES filmic tone mapping + sRGB conversion.
-    let mut out = ImageBuffer::new(out_w, out_h);
+    // 6. Linear HDR SSAA box-downsample + optional half-res HDR bloom + exposure + ACES + sRGB.
     let inv_samples = 1.0 / ((ssaa * ssaa) as f32);
-    out.rgba
-        .par_chunks_mut((out_w as usize) * 4)
+    let mut linear_out = vec![Vec3::ZERO; (out_w as usize) * (out_h as usize)];
+    linear_out
+        .par_chunks_mut(out_w as usize)
         .enumerate()
         .for_each(|(oy, row)| {
-            for ox in 0..(out_w as usize) {
+            for (ox, px_out) in row.iter_mut().enumerate() {
                 let mut sum = Vec3::ZERO;
                 for sy in 0..(ssaa as usize) {
                     let ry = (oy * ssaa as usize + sy) * (rw as usize);
@@ -1782,7 +1979,29 @@ fn render_with_camera_and_shadow(
                         sum += hdr[ry + ox * ssaa as usize + sx];
                     }
                 }
-                let mapped = aces_tonemap(sum * inv_samples);
+                *px_out = sum * inv_samples;
+            }
+        });
+
+    if eval.bloom_strength > 1e-4 && out_w >= 2 && out_h >= 2 {
+        apply_hdr_bloom(
+            &mut linear_out,
+            out_w as usize,
+            out_h as usize,
+            eval.bloom_threshold.max(0.0),
+            eval.bloom_strength.max(0.0),
+        );
+    }
+
+    let exposure = eval.exposure.max(0.0);
+    let mut out = ImageBuffer::new(out_w, out_h);
+    out.rgba
+        .par_chunks_mut((out_w as usize) * 4)
+        .enumerate()
+        .for_each(|(oy, row)| {
+            let lin_row = oy * (out_w as usize);
+            for ox in 0..(out_w as usize) {
+                let mapped = aces_tonemap(linear_out[lin_row + ox] * exposure);
                 let base = ox * 4;
                 row[base] = linear_to_srgb_u8(mapped.x);
                 row[base + 1] = linear_to_srgb_u8(mapped.y);
@@ -1792,6 +2011,245 @@ fn render_with_camera_and_shadow(
         });
 
     out
+}
+
+#[inline]
+fn cobble_hash(ix: i32, iy: i32, seed: u32) -> f32 {
+    let mut h = (ix as u32)
+        .wrapping_mul(374_761_393)
+        .wrapping_add((iy as u32).wrapping_mul(668_265_263))
+        .wrapping_add(seed.wrapping_mul(1_597_334_677));
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^= h >> 16;
+    h as f32 / u32::MAX as f32
+}
+
+#[inline]
+fn eval_cobble_detail(uv: Vec2, scale: f32) -> (f32, f32, f32, f32) {
+    let s = scale.max(0.01);
+    let u_raw = uv.x * s * 0.5;
+    let v_raw = uv.y * s;
+    let row = v_raw.floor() as i32;
+    let stagger = if row & 1 != 0 { 0.5 } else { 0.0 };
+    let u_st = u_raw + stagger;
+    let col = u_st.floor() as i32;
+    let fu = u_st.rem_euclid(1.0);
+    let fv = v_raw.rem_euclid(1.0);
+    // Matches src/mesh.rs: tightly-packed ~2:1 rectangular staggered cobblestone bricks.
+    let du = fu.min(1.0 - fu) * 2.0;
+    let dv = fv.min(1.0 - fv);
+    let edge_min = du.min(dv);
+    let edge_corner = (0.068 - du).max(0.0).powi(2) + (0.068 - dv).max(0.0).powi(2);
+    let stone_rect = smoothstep(0.040, 0.062, edge_min);
+    let corner_mask = 1.0 - smoothstep(0.020 * 0.020, 0.036 * 0.036, edge_corner);
+    let stone_mask = (stone_rect * corner_mask).clamp(0.0, 1.0);
+    let stone_var = cobble_hash(col, row, 719);
+    // Deterministic per-stone tilt (±0.08) + mortar groove edge bevel tilt for shimmering lamp streaks.
+    let tilt_u = (cobble_hash(col, row, 503) - 0.5) * 0.16;
+    let tilt_v = (cobble_hash(col, row, 607) - 0.5) * 0.16;
+    let edge_u = if fu < 0.5 { -1.0 } else { 1.0 }
+        * (1.0 - smoothstep(0.032, 0.095, du))
+        * stone_rect
+        * 0.22;
+    let edge_v = if fv < 0.5 { -1.0 } else { 1.0 }
+        * (1.0 - smoothstep(0.032, 0.095, dv))
+        * stone_rect
+        * 0.22;
+    (stone_mask, stone_var, tilt_u + edge_u, tilt_v + edge_v)
+}
+
+#[inline]
+fn eval_surface_material(
+    mat: &Material,
+    uv: Vec2,
+    world_pos: Vec3,
+    world_norm: Vec3,
+    vertex_color: Vec3,
+    uv_fp: f32,
+) -> (Vec3, Vec3, f32, f32) {
+    let mut albedo = mat.sample_albedo(uv, world_pos) * vertex_color;
+    let mut roughness = mat.roughness.clamp(0.04, 1.0);
+    let mut seam_glint = 0.0f32;
+    let mut perturbed_norm = world_norm;
+
+    if mat.voxel_seam {
+        let fu = uv.x.fract().abs();
+        let fv = uv.y.fract().abs();
+        let edge_d = fu.min(1.0 - fu).min(fv.min(1.0 - fv));
+        let seam_fade = 1.0 - smoothstep(0.06, 0.22, uv_fp);
+        let seam_darken = 0.64 + 0.36 * smoothstep(0.0, 0.058, edge_d);
+        albedo *= 1.0 - (1.0 - seam_darken) * seam_fade;
+        let glint_band =
+            smoothstep(0.020, 0.042, edge_d) * (1.0 - smoothstep(0.048, 0.085, edge_d));
+        let glint_gate = albedo.max_element().clamp(0.0, 1.0).powf(1.6)
+            * (1.0 - smoothstep(0.35, 0.70, roughness));
+        seam_glint = (glint_band * seam_fade * glint_gate).clamp(0.0, 1.0);
+    }
+
+    if let ProceduralPattern::Cobblestone { scale, .. } = mat.pattern {
+        let (stone_mask, stone_var, nx, nz) = eval_cobble_detail(uv, scale);
+        let puddle_noise = fbm3(world_pos * 0.42, 4242, 3) * 0.5 + 0.5;
+        let puddle = smoothstep(0.50, 0.66, puddle_noise);
+        let wet_stone_rough = 0.20 + 0.14 * stone_var;
+        let dry_rough = 0.85 + (wet_stone_rough - 0.85) * stone_mask;
+        let puddle_rough = 0.065 + 0.040 * (1.0 - stone_mask);
+        roughness = (dry_rough + (puddle_rough - dry_rough) * puddle).clamp(0.04, 1.0);
+        albedo *= 1.0 - puddle * 0.42;
+
+        let n = world_norm.normalize_or_zero();
+        if n.length_squared() > 1e-6 {
+            let t_ref = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Z };
+            let bitangent = n.cross(t_ref).normalize_or_zero();
+            let tangent = bitangent.cross(n).normalize_or_zero();
+            let bump_scale = 1.0 - puddle * 0.45;
+            perturbed_norm =
+                (n + tangent * (nx * bump_scale) + bitangent * (nz * bump_scale))
+                    .normalize_or_zero();
+        }
+    }
+
+    (albedo, perturbed_norm, roughness, seam_glint)
+}
+
+#[inline]
+fn apply_fog(
+    color: Vec3,
+    world_pos: Vec3,
+    cam_eye: Vec3,
+    emissive: Vec3,
+    eval: &EvaluatedScene,
+) -> Vec3 {
+    if !(eval.fog_end > eval.fog_start && eval.fog_end > 0.0) {
+        return color;
+    }
+    let cam_dist = (world_pos - cam_eye).length();
+    let fog_t = smoothstep(eval.fog_start, eval.fog_end, cam_dist);
+    if fog_t <= 1e-5 {
+        return color;
+    }
+    // Let ultra-bright emissive lights punch warmly through night mist.
+    let em_peak = emissive.max_element();
+    let fog_weight = if em_peak > 1.0 {
+        0.45
+    } else {
+        1.0 - 0.55 * em_peak.clamp(0.0, 1.0)
+    };
+    color.lerp(eval.fog_color, fog_t * fog_weight)
+}
+
+fn build_gaussian_kernel(radius: usize, sigma: f32) -> Vec<f32> {
+    let mut k = vec![0.0f32; radius * 2 + 1];
+    let inv_two_s2 = 1.0 / (2.0 * sigma * sigma).max(1e-6);
+    let mut sum = 0.0f32;
+    for (i, w) in k.iter_mut().enumerate() {
+        let d = i as f32 - radius as f32;
+        let v = (-d * d * inv_two_s2).exp();
+        *w = v;
+        sum += v;
+    }
+    let inv_sum = 1.0 / sum.max(1e-6);
+    for w in &mut k {
+        *w *= inv_sum;
+    }
+    k
+}
+
+fn blur_separable(src: &[Vec3], tmp: &mut [Vec3], dst: &mut [Vec3], w: usize, h: usize, kernel: &[f32]) {
+    let radius = (kernel.len() / 2) as isize;
+    let w_max = w as isize - 1;
+    let h_max = h as isize - 1;
+
+    // Horizontal pass
+    tmp.par_chunks_mut(w).enumerate().for_each(|(y, out_row)| {
+        let row_off = y * w;
+        for (x, out_px) in out_row.iter_mut().enumerate() {
+            let mut acc = Vec3::ZERO;
+            let xi = x as isize;
+            for (ki, &kw) in kernel.iter().enumerate() {
+                let sx = (xi + ki as isize - radius).clamp(0, w_max) as usize;
+                acc += src[row_off + sx] * kw;
+            }
+            *out_px = acc;
+        }
+    });
+
+    // Vertical pass
+    dst.par_chunks_mut(w).enumerate().for_each(|(y, out_row)| {
+        let yi = y as isize;
+        for (x, out_px) in out_row.iter_mut().enumerate() {
+            let mut acc = Vec3::ZERO;
+            for (ki, &kw) in kernel.iter().enumerate() {
+                let sy = (yi + ki as isize - radius).clamp(0, h_max) as usize;
+                acc += tmp[sy * w + x] * kw;
+            }
+            *out_px = acc;
+        }
+    });
+}
+
+fn apply_hdr_bloom(hdr: &mut [Vec3], w: usize, h: usize, threshold: f32, strength: f32) {
+    let bw = w.div_ceil(2);
+    let bh = h.div_ceil(2);
+    let hdr_ref = &*hdr;
+
+    // 1. Half-res bright extraction preserving chromatic hue of lamps & visors.
+    let mut bloom_a = vec![Vec3::ZERO; bw * bh];
+    bloom_a
+        .par_chunks_mut(bw)
+        .enumerate()
+        .for_each(|(by, out_row)| {
+            let y0 = (by * 2).min(h - 1);
+            let y1 = (by * 2 + 1).min(h - 1);
+            for (bx, out_px) in out_row.iter_mut().enumerate() {
+                let x0 = (bx * 2).min(w - 1);
+                let x1 = (bx * 2 + 1).min(w - 1);
+                let c = (hdr_ref[y0 * w + x0]
+                    + hdr_ref[y0 * w + x1]
+                    + hdr_ref[y1 * w + x0]
+                    + hdr_ref[y1 * w + x1])
+                    * 0.25;
+                let c = c.max(Vec3::ZERO).min(Vec3::splat(64.0));
+                let luma = c.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+                let energy = luma.max(c.max_element() * 0.75);
+                if energy > threshold && energy > 1e-5 {
+                    let scale = (energy - threshold) / energy;
+                    *out_px = c * scale;
+                }
+            }
+        });
+
+    // 2. Two separable Gaussian blur passes (tight inner glow + broad halo).
+    let mut tmp = vec![Vec3::ZERO; bw * bh];
+    let mut bloom_b = vec![Vec3::ZERO; bw * bh];
+    let k1 = build_gaussian_kernel(6, 3.2);
+    blur_separable(&bloom_a, &mut tmp, &mut bloom_b, bw, bh, &k1);
+    let k2 = build_gaussian_kernel(10, 5.2);
+    blur_separable(&bloom_b, &mut tmp, &mut bloom_a, bw, bh, &k2);
+
+    // 3. Bilinearly upsample and add bloom back into the full-res linear HDR buffer.
+    let bloom_ref = &bloom_a;
+    let sx_scale = bw as f32 / w as f32;
+    let sy_scale = bh as f32 / h as f32;
+    let bx_max = (bw - 1) as f32;
+    let by_max = (bh - 1) as f32;
+
+    hdr.par_chunks_mut(w).enumerate().for_each(|(oy, row)| {
+        let fy = ((oy as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, by_max);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(bh - 1);
+        let ty = fy - y0 as f32;
+        let row0 = y0 * bw;
+        let row1 = y1 * bw;
+        for (ox, px_out) in row.iter_mut().enumerate() {
+            let fx = ((ox as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, bx_max);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(bw - 1);
+            let tx = fx - x0 as f32;
+            let c0 = bloom_ref[row0 + x0].lerp(bloom_ref[row0 + x1], tx);
+            let c1 = bloom_ref[row1 + x0].lerp(bloom_ref[row1 + x1], tx);
+            *px_out += c0.lerp(c1, ty) * strength;
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1804,10 +2262,12 @@ fn shade_pbr(
     metallic: f32,
     roughness: f32,
     emissive: Vec3,
+    seam_glint: f32,
     ao: f32,
     eval: &EvaluatedScene,
     shadow_map: Option<&ShadowMap>,
     key_dir: Vec3,
+    key_intensity: f32,
 ) -> Vec3 {
     let n = if raw_norm.length_squared() > 1e-8 {
         raw_norm.normalize()
@@ -1821,16 +2281,20 @@ fn shade_pbr(
     };
     let n_dot_v = n.dot(v).max(1e-4);
 
-    let rough = roughness.clamp(0.045, 1.0);
+    let rough = (roughness - seam_glint * 0.22).clamp(0.04, 1.0);
     let metal = metallic.clamp(0.0, 1.0);
-    let f0 = Vec3::splat(0.04).lerp(albedo, metal);
+    let f0 = Vec3::splat(0.04 + seam_glint * 0.07).lerp(albedo, metal);
     let a = rough * rough;
     let a2 = a * a;
     let k = (rough + 1.0) * (rough + 1.0) * 0.125;
+    let spec_boost = 1.0 + seam_glint * 0.85;
 
     let mut direct = Vec3::ZERO;
 
     for (li, light) in eval.lights.iter().enumerate() {
+        if light.intensity <= 1e-4 {
+            continue;
+        }
         let (l_dir, radiance) = match light.kind {
             LightKind::Directional => {
                 let d = (-light.direction).normalize_or_zero();
@@ -1838,8 +2302,13 @@ fn shade_pbr(
             }
             LightKind::Point => {
                 let to_l = light.position - world_pos;
-                let dist_sq = to_l.length_squared().max(0.04);
-                (to_l / dist_sq.sqrt(), light.color * (light.intensity / dist_sq))
+                let dist_sq = to_l.length_squared();
+                if dist_sq > 28.0 * 28.0 {
+                    continue;
+                }
+                let d = dist_sq.sqrt().max(1e-4);
+                let atten = 1.0 / (1.0 + 0.24 * d + 0.20 * d * d);
+                (to_l / d, light.color * (light.intensity * atten))
             }
             LightKind::Spot => {
                 let to_l = light.position - world_pos;
@@ -1884,51 +2353,73 @@ fn shade_pbr(
         // Schlick Fresnel Approximation
         let fresnel = f0 + (Vec3::ONE - f0) * (1.0 - v_dot_h).powi(5);
 
-        let specular = (d_term * g_term * fresnel) / (4.0 * n_dot_v * n_dot_l).max(1e-4);
+        let specular =
+            ((d_term * g_term * fresnel) / (4.0 * n_dot_v * n_dot_l).max(1e-4)) * spec_boost;
         let k_d = (Vec3::ONE - fresnel) * (1.0 - metal);
         let diffuse = k_d * albedo * FRAC_1_PI;
 
         direct += (diffuse + specular) * radiance * (n_dot_l * shadow);
     }
 
-    // Hemisphere ambient sky/ground bounce + studio softbox Fresnel reflection bounce.
+    // Scene-driven hemisphere ambient lighting scaled strictly by ambient_intensity.
     let bg = eval.background;
+    let amb_col = eval.ambient_color.max(Vec3::ZERO);
+    let amb_int = eval.ambient_intensity.max(0.0);
     let hemi_t = n.y * 0.5 + 0.5;
-    let sky_amb = bg * 1.45 + Vec3::new(0.15, 0.19, 0.26);
-    let ground_amb = bg * 0.40 + Vec3::new(0.06, 0.055, 0.05);
+    let sky_amb = (amb_col * 1.45 + bg * 0.45) * amb_int;
+    let ground_amb = (amb_col * 0.40 + bg * 0.15) * amb_int;
     let irr = ground_amb.lerp(sky_amb, hemi_t);
-    let ambient_diff = albedo * (1.0 - metal) * irr * 0.52;
+    let ambient_diff = albedo * (1.0 - metal) * irr * 0.72;
 
     let refl = (n * (2.0 * n_dot_v) - v).normalize_or_zero();
-    let mut env = sample_sky_gradient(bg, refl, key_dir) * 1.25 + Vec3::new(0.04, 0.05, 0.065);
-    // Soft overhead studio light panel lobe in reflections (sharpens metals cleanly).
-    let panel_exp = (2.0 + (1.0 - rough) * 18.0).clamp(2.0, 20.0);
-    let panel_hit = refl.dot(key_dir).max(0.0).powf(panel_exp);
-    env += Vec3::new(0.95, 0.92, 0.88) * (panel_hit * 0.55 * (1.0 - rough * 0.65));
+    let mut env =
+        (sample_sky_gradient(eval, refl, key_dir, key_intensity) + amb_col * 0.25) * amb_int;
+    // Soft overhead directional lobe in reflections (only when a directional key light is present).
+    if key_intensity > 1e-3 {
+        let panel_exp = (2.0 + (1.0 - rough) * 18.0).clamp(2.0, 20.0);
+        let panel_hit = refl.dot(key_dir).max(0.0).powf(panel_exp);
+        let panel_scale = key_intensity.min(1.5) * 0.28 * amb_int.min(1.0);
+        env += Vec3::new(0.95, 0.92, 0.88) * (panel_hit * panel_scale * (1.0 - rough * 0.65));
+    }
 
     let f_ibl_max = Vec3::splat(1.0 - rough).max(f0);
     let f_ibl = f0 + (f_ibl_max - f0) * (1.0 - n_dot_v).powi(5);
-    let ambient_spec = env * f_ibl * (1.0 - rough * 0.55);
+    let ambient_spec = env * f_ibl * (1.0 - rough * 0.55) * (1.0 + seam_glint * 0.85);
 
     direct + (ambient_diff + ambient_spec) * ao + emissive
 }
 
 #[inline]
-fn sample_sky_gradient(bg: Vec3, dir: Vec3, key_dir: Vec3) -> Vec3 {
+fn sample_sky_gradient(
+    eval: &EvaluatedScene,
+    dir: Vec3,
+    key_dir: Vec3,
+    key_intensity: f32,
+) -> Vec3 {
+    let bg = eval.background;
+    let amb_scale = eval.ambient_intensity.clamp(0.0, 1.0);
     let h = dir.y.clamp(-1.0, 1.0);
-    let horizon = bg * 1.55 + Vec3::new(0.032, 0.042, 0.058);
-    let zenith = bg * 0.45 + Vec3::new(0.006, 0.010, 0.018);
-    let nadir = bg * 0.25 + Vec3::new(0.004, 0.005, 0.008);
+    let horizon = bg * (0.4 + 1.15 * amb_scale) + Vec3::new(0.032, 0.042, 0.058) * amb_scale;
+    let zenith = bg * (0.25 + 0.35 * amb_scale) + Vec3::new(0.006, 0.010, 0.018) * amb_scale;
+    let nadir = bg * (0.15 + 0.15 * amb_scale) + Vec3::new(0.004, 0.005, 0.008) * amb_scale;
 
-    let base = if h >= 0.0 {
+    let mut base = if h >= 0.0 {
         horizon.lerp(zenith, h.powf(0.58))
     } else {
         horizon.lerp(nadir, (-h).powf(0.65))
     };
 
-    // Gentle atmospheric studio lift toward key direction.
-    let glow = dir.dot(key_dir).max(0.0).powi(6) * 0.06;
-    base + Vec3::new(0.95, 0.92, 0.86) * glow
+    if eval.fog_end > eval.fog_start && eval.fog_end > 0.0 {
+        let horizon_band = (1.0 - h.abs()).powi(3);
+        base = base.lerp(eval.fog_color, horizon_band * 0.65);
+    }
+
+    // Gentle atmospheric studio lift toward key direction when directional key is active.
+    if key_intensity > 1e-3 {
+        let glow = dir.dot(key_dir).max(0.0).powi(6) * 0.04 * key_intensity.min(1.5);
+        base += Vec3::new(0.95, 0.92, 0.86) * glow;
+    }
+    base
 }
 
 #[inline]
@@ -1976,7 +2467,16 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 #[inline]
 fn aces_tonemap(x: Vec3) -> Vec3 {
     let c = x.max(Vec3::ZERO);
-    ((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14)).clamp(Vec3::ZERO, Vec3::ONE)
+    let aces_raw = ((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14)).clamp(Vec3::ZERO, Vec3::ONE);
+    let peak = c.max_element();
+    let hue_preserved = if peak > 1e-6 {
+        let mapped_peak =
+            ((peak * (2.51 * peak + 0.03)) / (peak * (2.43 * peak + 0.59) + 0.14)).clamp(0.0, 1.0);
+        c * (mapped_peak / peak)
+    } else {
+        Vec3::ZERO
+    };
+    aces_raw.lerp(hue_preserved, 0.35).clamp(Vec3::ZERO, Vec3::ONE)
 }
 
 #[inline]
@@ -2144,6 +2644,7 @@ mod tests {
                 scale: 3.0,
                 color2: [0.92, 0.88, 0.82],
             },
+            voxel_seam: false,
         };
         scene.upsert_node(SceneNode {
             name: "hero".to_string(),
@@ -2181,6 +2682,7 @@ mod tests {
             emissive: [0.0, 0.05, 0.08],
             opacity: 0.45,
             pattern: ProceduralPattern::Solid,
+            voxel_seam: false,
         };
         scene.upsert_node(SceneNode {
             name: "glass_box".to_string(),
@@ -2315,5 +2817,303 @@ mod tests {
         assert_eq!(reader.info().width, 64);
         assert_eq!(reader.info().height, 48);
         assert_eq!(reader.info().color_type, png::ColorType::Rgba);
+    }
+
+    #[test]
+    fn vertex_colors_multiply_material_albedo() {
+        let mut scene = Scene::new();
+        scene.show_floor = false;
+        scene.background = [0.0, 0.0, 0.0];
+        scene.camera.position = Vec3::new(0.0, 0.0, 3.0);
+        scene.camera.target = Vec3::ZERO;
+
+        let mut red_quad = Mesh::new();
+        red_quad.material = Material {
+            color: [1.0, 1.0, 1.0],
+            roughness: 0.9,
+            metallic: 0.0,
+            ..Default::default()
+        };
+        let v0 = red_quad.push_vertex_colored(Vec3::new(-1.0, -1.0, 0.0), Vec3::Z, Vec2::new(0.0, 0.0), [1.0, 0.0, 0.0]);
+        let v1 = red_quad.push_vertex_colored(Vec3::new(1.0, -1.0, 0.0), Vec3::Z, Vec2::new(1.0, 0.0), [0.0, 0.0, 1.0]);
+        let v2 = red_quad.push_vertex_colored(Vec3::new(1.0, 1.0, 0.0), Vec3::Z, Vec2::new(1.0, 1.0), [0.0, 0.0, 1.0]);
+        let v3 = red_quad.push_vertex_colored(Vec3::new(-1.0, 1.0, 0.0), Vec3::Z, Vec2::new(0.0, 1.0), [1.0, 0.0, 0.0]);
+        red_quad.push_quad(v0, v1, v2, v3);
+
+        scene.upsert_node(SceneNode {
+            name: "colored_quad".to_string(),
+            parent: None,
+            transform: Transform::default(),
+            mesh: Some(red_quad),
+            armature: None,
+            anim: NodeAnimation::default(),
+            visible: true,
+        });
+
+        let img = render_frame(
+            &scene,
+            0.0,
+            &RenderConfig {
+                width: 64,
+                height: 64,
+                shadows: false,
+                ssao: false,
+                ..Default::default()
+            },
+        );
+        let left_idx = (32 * 64 + 18) * 4;
+        let right_idx = (32 * 64 + 46) * 4;
+        assert!(
+            img.rgba[left_idx] > img.rgba[left_idx + 2] + 30,
+            "left side should be red-tinted: {:?}",
+            &img.rgba[left_idx..left_idx + 3]
+        );
+        assert!(
+            img.rgba[right_idx + 2] > img.rgba[right_idx] + 30,
+            "right side should be blue-tinted: {:?}",
+            &img.rgba[right_idx..right_idx + 3]
+        );
+    }
+
+    #[test]
+    fn voxel_seam_darkens_border_glints_bevel_and_fades_with_distance() {
+        let glossy = Material {
+            color: [1.0, 1.0, 1.0],
+            roughness: 0.25,
+            voxel_seam: true,
+            ..Default::default()
+        };
+        let (border_alb, _, _, border_glint) =
+            eval_surface_material(&glossy, Vec2::new(0.005, 0.5), Vec3::ZERO, Vec3::Y, Vec3::ONE, 0.01);
+        let (bevel_alb, _, _, bevel_glint) =
+            eval_surface_material(&glossy, Vec2::new(0.044, 0.5), Vec3::ZERO, Vec3::Y, Vec3::ONE, 0.01);
+        let (center_alb, _, _, center_glint) =
+            eval_surface_material(&glossy, Vec2::new(0.5, 0.5), Vec3::ZERO, Vec3::Y, Vec3::ONE, 0.01);
+        let (far_border_alb, _, _, far_glint) =
+            eval_surface_material(&glossy, Vec2::new(0.005, 0.5), Vec3::ZERO, Vec3::Y, Vec3::ONE, 0.30);
+
+        assert!(border_alb.x < 0.84 && border_alb.x >= 0.62);
+        assert!(center_alb.x > 0.99);
+        assert!(bevel_alb.x > border_alb.x && bevel_alb.x <= center_alb.x);
+        assert!(bevel_glint > 0.5, "glint should peak on bright glossy bevel band");
+        assert!(border_glint < 0.1 && center_glint < 0.01);
+        assert!(
+            far_border_alb.x > 0.99 && far_glint < 0.01,
+            "distant voxels must attenuate seam and glint to prevent moire"
+        );
+
+        let dark_matte = Material {
+            color: [0.05, 0.05, 0.06],
+            roughness: 0.85,
+            voxel_seam: true,
+            ..Default::default()
+        };
+        let (_, _, _, dark_glint) =
+            eval_surface_material(&dark_matte, Vec2::new(0.044, 0.5), Vec3::ZERO, Vec3::Y, Vec3::ONE, 0.01);
+        assert!(
+            dark_glint < 1e-4,
+            "dark matte voxels must never get glowing wireframe outlines, got {dark_glint}"
+        );
+    }
+
+    #[test]
+    fn wet_cobblestone_modulates_roughness_for_stone_mortar_and_puddles() {
+        let mat = Material {
+            color: [0.3, 0.32, 0.36],
+            roughness: 0.5,
+            pattern: ProceduralPattern::Cobblestone {
+                scale: 2.0,
+                color2: [0.05, 0.05, 0.06],
+            },
+            ..Default::default()
+        };
+
+        let mut min_rough = f32::INFINITY;
+        let mut max_rough = f32::NEG_INFINITY;
+        let mut saw_wet_stone = false;
+        let mut saw_perturbed_normal = false;
+        for iz in 0..24 {
+            for ix in 0..24 {
+                let p = Vec3::new(ix as f32 * 0.7, 0.0, iz as f32 * 0.7);
+                let (_, n_stone, r_stone, _) =
+                    eval_surface_material(&mat, Vec2::new(0.5, 0.25), p, Vec3::Y, Vec3::ONE, 0.01);
+                let (_, _, r_mortar, _) =
+                    eval_surface_material(&mat, Vec2::new(0.0, 0.0), p, Vec3::Y, Vec3::ONE, 0.01);
+                min_rough = min_rough.min(r_stone).min(r_mortar);
+                max_rough = max_rough.max(r_stone).max(r_mortar);
+                if (0.20..=0.35).contains(&r_stone) {
+                    saw_wet_stone = true;
+                }
+                if (n_stone - Vec3::Y).length() > 0.005 {
+                    saw_perturbed_normal = true;
+                }
+            }
+        }
+        assert!(min_rough <= 0.075, "expected mirror-wet puddle roughness 0.04..0.075, got {min_rough}");
+        assert!(max_rough >= 0.80, "expected dry rough mortar grooves ~0.85, got {max_rough}");
+        assert!(saw_wet_stone, "expected glossy wet stone tops in 0.20..0.34 roughness");
+        assert!(saw_perturbed_normal, "expected cobblestone normal perturbation for lamp streaks");
+
+        // Hue-preserving ACES roll-off should retain rich warm amber separation on hot lanterns.
+        let hot_amber = aces_tonemap(Vec3::new(6.0, 3.4, 0.88));
+        assert!(
+            hot_amber.x - hot_amber.z > 0.30,
+            "warm amber highlights should not clip to sterile white: {hot_amber:?}"
+        );
+    }
+
+    #[test]
+    fn camera_roll_and_frustum_culling_behave_correctly() {
+        let mut cam_eval = EvaluatedCamera {
+            position: Vec3::new(0.0, 0.0, 5.0),
+            target: Vec3::ZERO,
+            up: Vec3::Y,
+            fov_deg: 50.0,
+            roll_deg: 0.0,
+        };
+        let flat = ViewCamera::from_evaluated(&cam_eval, 160, 90);
+        cam_eval.roll_deg = 30.0;
+        let rolled = ViewCamera::from_evaluated(&cam_eval, 160, 90);
+        assert!((flat.forward - rolled.forward).length() < 1e-5);
+        assert!((flat.up.dot(rolled.up) - 30.0_f32.to_radians().cos()).abs() < 1e-4);
+
+        let planes = flat.frustum_planes();
+        let visible_box = Aabb {
+            min: Vec3::new(-1.0, -1.0, -1.0),
+            max: Vec3::new(1.0, 1.0, 1.0),
+        };
+        let offscreen_box = Aabb {
+            min: Vec3::new(50.0, 50.0, -2.0),
+            max: Vec3::new(52.0, 52.0, 2.0),
+        };
+        let behind_box = Aabb {
+            min: Vec3::new(-1.0, -1.0, 10.0),
+            max: Vec3::new(1.0, 1.0, 12.0),
+        };
+        assert!(!aabb_outside_frustum(&visible_box, &planes, 0.15));
+        assert!(aabb_outside_frustum(&offscreen_box, &planes, 0.15));
+        assert!(aabb_outside_frustum(&behind_box, &planes, 0.15));
+    }
+
+    #[test]
+    fn night_atmosphere_fog_exposure_bloom_and_point_light_cutoff() {
+        let mut scene = Scene::new();
+        scene.show_floor = false;
+        scene.background = [0.005, 0.008, 0.02];
+        scene.ambient_color = [0.08, 0.12, 0.25];
+        scene.ambient_intensity = 0.08;
+        scene.exposure = 1.0;
+        scene.fog_color = [0.06, 0.08, 0.18];
+        scene.fog_start = 2.0;
+        scene.fog_end = 10.0;
+        scene.bloom_strength = 0.0;
+        scene.bloom_threshold = 0.9;
+        scene.camera.position = Vec3::new(0.0, 0.0, 4.0);
+        scene.camera.target = Vec3::ZERO;
+        scene.lights = vec![crate::scene::Light {
+            name: "far_lamp".to_string(),
+            kind: LightKind::Point,
+            position: Vec3::new(0.0, 0.0, 40.0),
+            direction: Vec3::NEG_Y,
+            color: [1.0, 0.7, 0.3],
+            intensity: 100.0,
+            cast_shadow: false,
+            pos_keys: Vec::new(),
+            intensity_keys: Vec::new(),
+        }];
+
+        let lamp_mat = Material {
+            name: "lamp".to_string(),
+            color: [1.0, 0.8, 0.4],
+            emissive: [4.0, 2.8, 1.0],
+            roughness: 0.4,
+            ..Default::default()
+        };
+        scene.upsert_node(SceneNode {
+            name: "lamp_box".to_string(),
+            parent: None,
+            transform: Transform {
+                scale: Vec3::splat(0.5),
+                ..Default::default()
+            },
+            mesh: Some(make_cube(lamp_mat)),
+            armature: None,
+            anim: NodeAnimation::default(),
+            visible: true,
+        });
+
+        let cfg = RenderConfig {
+            width: 96,
+            height: 72,
+            ssaa: 1,
+            shadows: false,
+            ssao: false,
+            wireframe: false,
+        };
+        let no_bloom = render_frame(&scene, 0.0, &cfg);
+
+        scene.bloom_strength = 0.9;
+        let with_bloom = render_frame(&scene, 0.0, &cfg);
+
+        // Pixels just outside the glowing lamp cube should brighten warmly with bloom enabled.
+        let halo_idx = (36 * 96 + 32) * 4;
+        let sum_no = no_bloom.rgba[halo_idx] as u32
+            + no_bloom.rgba[halo_idx + 1] as u32
+            + no_bloom.rgba[halo_idx + 2] as u32;
+        let sum_yes = with_bloom.rgba[halo_idx] as u32
+            + with_bloom.rgba[halo_idx + 1] as u32
+            + with_bloom.rgba[halo_idx + 2] as u32;
+        assert!(
+            sum_yes > sum_no + 8,
+            "bloom should add warm glow halo around bright emissive lamp (no={sum_no}, yes={sum_yes})"
+        );
+
+        // Exposure scaling check.
+        scene.bloom_strength = 0.0;
+        scene.exposure = 2.0;
+        let higher_exp = render_frame(&scene, 0.0, &cfg);
+        let corner_no = no_bloom.rgba[0] as u32 + no_bloom.rgba[1] as u32 + no_bloom.rgba[2] as u32;
+        let corner_hi =
+            higher_exp.rgba[0] as u32 + higher_exp.rgba[1] as u32 + higher_exp.rgba[2] as u32;
+        assert!(corner_hi > corner_no, "higher exposure must brighten output");
+
+        // Point light beyond 28.0 should contribute zero radiance.
+        let eval = scene.evaluate(0.0);
+        let unlit = shade_pbr(
+            Vec3::ZERO,
+            Vec3::Z,
+            Vec3::Z,
+            Vec3::ONE,
+            0.0,
+            0.5,
+            Vec3::ZERO,
+            0.0,
+            1.0,
+            &eval,
+            None,
+            Vec3::Y,
+            0.0,
+        );
+        assert!(unlit.max_element() < 0.05, "far point light > 28m must be skipped, got {unlit:?}");
+
+        // Fog must resist ultra-bright emissive lights compared to non-emissive surfaces.
+        let fogged_plain = apply_fog(Vec3::ZERO, Vec3::new(0.0, 0.0, -10.0), Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, &eval);
+        let fogged_em = apply_fog(Vec3::splat(3.0), Vec3::new(0.0, 0.0, -10.0), Vec3::new(0.0, 0.0, 4.0), Vec3::splat(3.0), &eval);
+        assert!((fogged_plain - eval.fog_color).length() < 1e-4);
+        assert!(fogged_em.x > eval.fog_color.x + 1.0);
+    }
+
+    #[test]
+    fn storyboard_times_renders_requested_timestamps_and_handles_empty() {
+        let scene = make_test_scene();
+        let sb = render_storyboard_times(&scene, &[0.0, 1.0, 2.0], 2, 80, 60);
+        assert_eq!(sb.width, 160);
+        assert_eq!(sb.height, 120);
+        assert!(has_color_variation(&sb));
+
+        let empty_sb = render_storyboard_times(&scene, &[], 2, 64, 48);
+        assert_eq!(empty_sb.width, 64);
+        assert_eq!(empty_sb.height, 48);
+        assert!(has_color_variation(&empty_sb));
     }
 }

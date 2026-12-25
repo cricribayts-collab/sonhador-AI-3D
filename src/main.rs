@@ -3,7 +3,8 @@ use sonhador::export::{export_glb, export_obj, export_stl, export_svg_blueprint}
 use sonhador::mcp::run_mcp_server;
 use sonhador::preview::serve_preview;
 use sonhador::render::{
-    render_frame, render_quad, render_storyboard, render_video_ffmpeg, RenderConfig,
+    render_frame, render_quad, render_storyboard, render_storyboard_times, render_video_ffmpeg,
+    RenderConfig,
 };
 use std::env;
 use std::fs;
@@ -147,6 +148,7 @@ fn takes_value(flag: &str) -> bool {
             | "--tile-height"
             | "--frames"
             | "--cols"
+            | "--times"
             | "--fps"
             | "--ssaa"
             | "--port"
@@ -231,11 +233,16 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
         img.save_png(Path::new(&quad_out))?;
     }
     if let Some(sb_out) = get_opt(args, "--storyboard") {
-        let frames = get_usize(args, "--frames", 9);
         let cols = get_usize(args, "--cols", 3);
         let tw = get_u32(args, "--tile-width", 320);
         let th = get_u32(args, "--tile-height", 240);
-        let img = render_storyboard(&res.scene, frames, cols, tw, th);
+        let img = if let Some(times_str) = get_opt(args, "--times") {
+            let times = parse_times_list(&times_str)?;
+            render_storyboard_times(&res.scene, &times, cols, tw, th)
+        } else {
+            let frames = get_usize(args, "--frames", 9);
+            render_storyboard(&res.scene, frames, cols, tw, th)
+        };
         img.save_png(Path::new(&sb_out))?;
     }
     if let Some(vid_out) = get_opt(args, "--video") {
@@ -371,21 +378,45 @@ fn cmd_storyboard(args: &[String]) -> Result<(), String> {
     let (src, _) = load_source(args)?;
     let out = get_opt(args, "--out").ok_or_else(|| "Informe --out <storyboard.png>".to_string())?;
     let res = eval_script(&src, &EvalOptions { strict: false })?;
-    let frames = get_usize(args, "--frames", 9);
     let cols = get_usize(args, "--cols", 3);
     let tw = get_u32(args, "--tile-width", 320);
     let th = get_u32(args, "--tile-height", 240);
-    let img = render_storyboard(&res.scene, frames, cols, tw, th);
+    let (img, frame_count) = if let Some(times_str) = get_opt(args, "--times") {
+        let times = parse_times_list(&times_str)?;
+        let n = times.len();
+        (render_storyboard_times(&res.scene, &times, cols, tw, th), n)
+    } else {
+        let frames = get_usize(args, "--frames", 9);
+        (render_storyboard(&res.scene, frames, cols, tw, th), frames)
+    };
     img.save_png(Path::new(&out))?;
     println!(
         "Storyboard '{}' ({} frames, {}x{}) gerado em {:.1} ms",
         out,
-        frames,
+        frame_count,
         img.width,
         img.height,
         t0.elapsed().as_secs_f64() * 1000.0
     );
     Ok(())
+}
+
+fn parse_times_list(s: &str) -> Result<Vec<f32>, String> {
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let trimmed = part.trim().trim_end_matches('s');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val = trimmed
+            .parse::<f32>()
+            .map_err(|_| format!("Tempo inválido em --times: '{}'", part))?;
+        out.push(val);
+    }
+    if out.is_empty() {
+        return Err("Lista --times vazia".to_string());
+    }
+    Ok(out)
 }
 
 fn cmd_animate(args: &[String]) -> Result<(), String> {

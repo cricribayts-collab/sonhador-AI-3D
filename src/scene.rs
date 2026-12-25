@@ -38,6 +38,8 @@ pub struct NodeAnimation {
     pub color: Vec<Keyframe<[f32; 3]>>,
     pub emissive: Vec<Keyframe<[f32; 3]>>,
     pub opacity: Vec<Keyframe<f32>>,
+    #[serde(default)]
+    pub visible_keys: Vec<Keyframe<f32>>,
     pub morphs: HashMap<String, Vec<Keyframe<f32>>>,
     pub modifiers: Vec<MotionModifier>,
 }
@@ -125,6 +127,13 @@ fn sample_segment<T>(keys: &[Keyframe<T>], t: f32, loop_mode: LoopMode) -> (usiz
                 if dt <= 1e-6 {
                     return (i + 1, i + 1, 0.0);
                 }
+                if keys[i].easing == Easing::Step {
+                    return if te >= t1 {
+                        (i + 1, i + 1, 0.0)
+                    } else {
+                        (i, i, 0.0)
+                    };
+                }
                 let u = ((te - t0) / dt).clamp(0.0, 1.0);
                 // Outgoing interpolation stored on k0 (Blender/CSS/glTF convention).
                 let w = keys[i].easing.eval(u);
@@ -153,6 +162,13 @@ fn sample_segment<T>(keys: &[Keyframe<T>], t: f32, loop_mode: LoopMode) -> (usiz
                 let dt = t1 - t0;
                 if dt <= 1e-6 {
                     return (i1, i1, 0.0);
+                }
+                if keys[i0].easing == Easing::Step {
+                    return if te >= t1 {
+                        (i1, i1, 0.0)
+                    } else {
+                        (i0, i0, 0.0)
+                    };
                 }
                 let u = ((te - t0) / dt).clamp(0.0, 1.0);
                 let w = keys[i0].easing.eval(u);
@@ -804,6 +820,7 @@ fn evaluate_emitter(emitter: &ParticleEmitter, emitter_idx: usize, t: f32) -> Op
         emissive: emitter.emissive,
         opacity: 1.0,
         pattern: ProceduralPattern::Solid,
+        voxel_seam: false,
     };
 
     let base_seed = (emitter_idx as u32).wrapping_mul(1973).wrapping_add(9277);
@@ -913,9 +930,13 @@ pub struct Camera {
     pub target: Vec3,
     pub up: Vec3,
     pub fov_deg: f32,
+    #[serde(default)]
+    pub roll_deg: f32,
     pub pos_keys: Vec<Keyframe<Vec3>>,
     pub target_keys: Vec<Keyframe<Vec3>>,
     pub fov_keys: Vec<Keyframe<f32>>,
+    #[serde(default)]
+    pub roll_keys: Vec<Keyframe<f32>>,
     pub orbit_deg_per_sec: f32,
     pub track_node: Option<String>,
 }
@@ -927,9 +948,11 @@ impl Default for Camera {
             target: Vec3::new(0.0, 0.8, 0.0),
             up: Vec3::Y,
             fov_deg: 45.0,
+            roll_deg: 0.0,
             pos_keys: Vec::new(),
             target_keys: Vec::new(),
             fov_keys: Vec::new(),
+            roll_keys: Vec::new(),
             orbit_deg_per_sec: 0.0,
             track_node: None,
         }
@@ -942,6 +965,7 @@ pub struct EvaluatedCamera {
     pub target: Vec3,
     pub up: Vec3,
     pub fov_deg: f32,
+    pub roll_deg: f32,
 }
 
 impl Camera {
@@ -965,11 +989,13 @@ impl Camera {
         }
         let fov_deg = sample_track_f32(&self.fov_keys, t, self.fov_deg, LoopMode::Once)
             .clamp(5.0, 150.0);
+        let roll_deg = sample_track_f32(&self.roll_keys, t, self.roll_deg, LoopMode::Once);
         EvaluatedCamera {
             position,
             target,
             up,
             fov_deg,
+            roll_deg,
         }
     }
 }
@@ -1009,12 +1035,47 @@ pub struct SceneNode {
     pub visible: bool,
 }
 
+fn default_fog_color() -> [f32; 3] {
+    [0.015, 0.03, 0.07]
+}
+fn default_fog_start() -> f32 {
+    10.0
+}
+fn default_bloom_threshold() -> f32 {
+    1.0
+}
+fn default_exposure() -> f32 {
+    1.0
+}
+fn default_ambient_color() -> [f32; 3] {
+    [0.16, 0.22, 0.34]
+}
+fn default_ambient_intensity() -> f32 {
+    0.35
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scene {
     pub duration: f32,
     pub fps: u32,
     pub background: [f32; 3],
     pub show_floor: bool,
+    #[serde(default = "default_fog_color")]
+    pub fog_color: [f32; 3],
+    #[serde(default = "default_fog_start")]
+    pub fog_start: f32,
+    #[serde(default)]
+    pub fog_end: f32,
+    #[serde(default)]
+    pub bloom_strength: f32,
+    #[serde(default = "default_bloom_threshold")]
+    pub bloom_threshold: f32,
+    #[serde(default = "default_exposure")]
+    pub exposure: f32,
+    #[serde(default = "default_ambient_color")]
+    pub ambient_color: [f32; 3],
+    #[serde(default = "default_ambient_intensity")]
+    pub ambient_intensity: f32,
     pub nodes: Vec<SceneNode>,
     pub armatures: Vec<Armature>,
     pub emitters: Vec<ParticleEmitter>,
@@ -1052,6 +1113,14 @@ pub struct EvaluatedScene {
     pub time: f32,
     pub background: Vec3,
     pub show_floor: bool,
+    pub fog_color: Vec3,
+    pub fog_start: f32,
+    pub fog_end: f32,
+    pub bloom_strength: f32,
+    pub bloom_threshold: f32,
+    pub exposure: f32,
+    pub ambient_color: Vec3,
+    pub ambient_intensity: f32,
     pub camera: EvaluatedCamera,
     pub lights: Vec<EvaluatedLight>,
     pub instances: Vec<EvaluatedInstance>,
@@ -1150,6 +1219,14 @@ impl Scene {
             fps: 24,
             background: [0.06, 0.08, 0.12],
             show_floor: true,
+            fog_color: default_fog_color(),
+            fog_start: default_fog_start(),
+            fog_end: 0.0,
+            bloom_strength: 0.0,
+            bloom_threshold: default_bloom_threshold(),
+            exposure: default_exposure(),
+            ambient_color: default_ambient_color(),
+            ambient_intensity: default_ambient_intensity(),
             nodes: Vec::new(),
             armatures: Vec::new(),
             emitters: Vec::new(),
@@ -1289,7 +1366,12 @@ impl Scene {
                 None => (Mat4::IDENTITY, true),
             };
             world_mats[i] = p_world * local_mats[i];
-            effective_visible[i] = node.visible && p_vis;
+            let anim_visible = if node.anim.visible_keys.is_empty() {
+                true
+            } else {
+                sample_track_f32(&node.anim.visible_keys, t, 1.0, node.anim.loop_mode) >= 0.5
+            };
+            effective_visible[i] = node.visible && anim_visible && p_vis;
         }
 
         // Pass 2: resolve LookAt modifiers in topological order using world positions
@@ -1482,6 +1564,14 @@ impl Scene {
             time: t,
             background: Vec3::from(self.background),
             show_floor: self.show_floor,
+            fog_color: Vec3::from(self.fog_color),
+            fog_start: self.fog_start,
+            fog_end: self.fog_end,
+            bloom_strength: self.bloom_strength,
+            bloom_threshold: self.bloom_threshold,
+            exposure: self.exposure,
+            ambient_color: Vec3::from(self.ambient_color),
+            ambient_intensity: self.ambient_intensity,
             camera,
             lights,
             instances,
@@ -1716,6 +1806,7 @@ impl Scene {
             target: center,
             up,
             fov_deg,
+            roll_deg: 0.0,
         }
     }
 }
@@ -2091,5 +2182,117 @@ mod tests {
 
         let framed = scene.auto_frame_camera(0.0);
         assert!(framed.position.distance(framed.target) > 5.0);
+        approx(framed.roll_deg, 0.0, 1e-6);
+    }
+
+    #[test]
+    fn step_easing_roll_and_visible_keys() {
+        let keys = vec![
+            Keyframe {
+                time: 0.0,
+                value: Vec3::new(0.0, 0.0, 5.0),
+                easing: Easing::Step,
+            },
+            Keyframe {
+                time: 2.0,
+                value: Vec3::new(5.0, 1.0, 0.0),
+                easing: Easing::Linear,
+            },
+            Keyframe {
+                time: 4.0,
+                value: Vec3::new(10.0, 1.0, 0.0),
+                easing: Easing::Linear,
+            },
+        ];
+        assert_eq!(
+            sample_track_vec3(&keys, 1.99999, Vec3::ZERO, LoopMode::Once),
+            Vec3::new(0.0, 0.0, 5.0)
+        );
+        assert_eq!(
+            sample_track_vec3(&keys, 2.0, Vec3::ZERO, LoopMode::Once),
+            Vec3::new(5.0, 1.0, 0.0)
+        );
+        // Unsorted order still obeys strict step hold until k1.time
+        let unsorted = vec![keys[2].clone(), keys[0].clone(), keys[1].clone()];
+        assert_eq!(
+            sample_track_vec3(&unsorted, 1.999, Vec3::ZERO, LoopMode::Once),
+            Vec3::new(0.0, 0.0, 5.0)
+        );
+        assert_eq!(
+            sample_track_vec3(&unsorted, 2.0, Vec3::ZERO, LoopMode::Once),
+            Vec3::new(5.0, 1.0, 0.0)
+        );
+
+        let mut scene = Scene::new();
+        scene.camera.roll_deg = 2.0;
+        scene.camera.roll_keys = vec![
+            Keyframe {
+                time: 0.0,
+                value: -4.0,
+                easing: Easing::Step,
+            },
+            Keyframe {
+                time: 2.0,
+                value: 6.0,
+                easing: Easing::Linear,
+            },
+        ];
+        scene.upsert_node(SceneNode {
+            name: "ghost".to_string(),
+            parent: None,
+            transform: Transform::default(),
+            mesh: Some(make_unit_cube(Material::default())),
+            armature: None,
+            anim: NodeAnimation {
+                visible_keys: vec![
+                    Keyframe {
+                        time: 0.0,
+                        value: 1.0,
+                        easing: Easing::Step,
+                    },
+                    Keyframe {
+                        time: 1.0,
+                        value: 0.0,
+                        easing: Easing::Step,
+                    },
+                    Keyframe {
+                        time: 2.0,
+                        value: 1.0,
+                        easing: Easing::Step,
+                    },
+                ],
+                ..Default::default()
+            },
+            visible: true,
+        });
+        scene.upsert_node(SceneNode {
+            name: "ghost_child".to_string(),
+            parent: Some("ghost".to_string()),
+            transform: Transform::default(),
+            mesh: Some(make_unit_cube(Material::default())),
+            armature: None,
+            anim: NodeAnimation::default(),
+            visible: true,
+        });
+
+        let e0 = scene.evaluate(0.5);
+        approx(e0.camera.roll_deg, -4.0, 1e-5);
+        assert_eq!(e0.instances.len(), 2);
+
+        let e1 = scene.evaluate(1.5);
+        approx(e1.camera.roll_deg, -4.0, 1e-5);
+        assert!(e1.instances.is_empty());
+
+        let e2 = scene.evaluate(2.0);
+        approx(e2.camera.roll_deg, 6.0, 1e-5);
+        assert_eq!(e2.instances.len(), 2);
+
+        // Verify v0.2 atmosphere defaults match spec
+        approx(e0.fog_start, 10.0, 1e-5);
+        approx(e0.fog_end, 0.0, 1e-5);
+        approx(e0.bloom_strength, 0.0, 1e-5);
+        approx(e0.bloom_threshold, 1.0, 1e-5);
+        approx(e0.exposure, 1.0, 1e-5);
+        approx(e0.ambient_intensity, 0.35, 1e-5);
     }
 }

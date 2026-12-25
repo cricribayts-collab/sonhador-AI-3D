@@ -1,6 +1,7 @@
 use crate::math::eval_catmull_rom;
 use crate::mesh::Mesh;
 use glam::{Vec2, Vec3};
+use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
 pub fn make_box(w: f32, h: f32, d: f32) -> Mesh {
@@ -556,6 +557,172 @@ pub fn make_text3d(text: &str, size: f32, depth: f32) -> Mesh {
     out
 }
 
+/// Builds a MagicaVoxel-style voxel mesh with hidden-face culling, 3-neighbor corner AO,
+/// AO-aware quad diagonal flipping, deterministic per-voxel brightness jitter, and quad UVs
+/// ready for micro-bevel seam shading.
+pub fn make_voxels(cells: &[(i32, i32, i32, [f32; 3])], voxel_size: f32, jitter: f32) -> Mesh {
+    let mut m = Mesh::new();
+    m.material.voxel_seam = true;
+    m.material.color = [1.0, 1.0, 1.0];
+
+    let s = voxel_size.max(1e-5);
+    let mut map: HashMap<(i32, i32, i32), [f32; 3]> = HashMap::with_capacity(cells.len());
+    for &(x, y, z, col) in cells {
+        map.insert((x, y, z), col);
+    }
+    if map.is_empty() {
+        return m;
+    }
+
+    let mut sorted_cells: Vec<((i32, i32, i32), [f32; 3])> =
+        map.iter().map(|(&k, &v)| (k, v)).collect();
+    sorted_cells.sort_unstable_by_key(|&(coord, _)| coord);
+
+    struct VoxelFace {
+        normal: (i32, i32, i32),
+        t1: (i32, i32, i32),
+        t2: (i32, i32, i32),
+        corners: [(i32, i32, i32); 4],
+    }
+
+    // All 6 cardinal faces with CCW outward winding and tangent basis (t1, t2).
+    const FACES: [VoxelFace; 6] = [
+        // +X
+        VoxelFace {
+            normal: (1, 0, 0),
+            t1: (0, 1, 0),
+            t2: (0, 0, 1),
+            corners: [(1, 0, 1), (1, 0, 0), (1, 1, 0), (1, 1, 1)],
+        },
+        // -X
+        VoxelFace {
+            normal: (-1, 0, 0),
+            t1: (0, 1, 0),
+            t2: (0, 0, 1),
+            corners: [(0, 0, 0), (0, 0, 1), (0, 1, 1), (0, 1, 0)],
+        },
+        // +Y
+        VoxelFace {
+            normal: (0, 1, 0),
+            t1: (1, 0, 0),
+            t2: (0, 0, 1),
+            corners: [(0, 1, 1), (1, 1, 1), (1, 1, 0), (0, 1, 0)],
+        },
+        // -Y
+        VoxelFace {
+            normal: (0, -1, 0),
+            t1: (1, 0, 0),
+            t2: (0, 0, 1),
+            corners: [(0, 0, 0), (1, 0, 0), (1, 0, 1), (0, 0, 1)],
+        },
+        // +Z
+        VoxelFace {
+            normal: (0, 0, 1),
+            t1: (1, 0, 0),
+            t2: (0, 1, 0),
+            corners: [(0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)],
+        },
+        // -Z
+        VoxelFace {
+            normal: (0, 0, -1),
+            t1: (1, 0, 0),
+            t2: (0, 1, 0),
+            corners: [(1, 0, 0), (0, 0, 0), (0, 1, 0), (1, 1, 0)],
+        },
+    ];
+
+    const QUAD_UVS: [Vec2; 4] = [
+        Vec2::new(0.0, 0.0),
+        Vec2::new(1.0, 0.0),
+        Vec2::new(1.0, 1.0),
+        Vec2::new(0.0, 1.0),
+    ];
+
+    for ((x, y, z), base_rgb) in sorted_cells {
+        let mut h = (x as u32)
+            .wrapping_mul(374_761_393)
+            .wrapping_add((y as u32).wrapping_mul(668_265_263))
+            .wrapping_add((z as u32).wrapping_mul(2_147_483_647));
+        h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+        h ^= h >> 16;
+        let j_norm = (h as f32 / u32::MAX as f32) * 2.0 - 1.0;
+        let jitter_mult = (1.0 + j_norm * jitter).max(0.0);
+
+        for face in &FACES {
+            let (nx, ny, nz) = face.normal;
+            let adj = (x + nx, y + ny, z + nz);
+            if map.contains_key(&adj) {
+                continue;
+            }
+
+            let normal_v = Vec3::new(nx as f32, ny as f32, nz as f32);
+            let mut ao = [1.0_f32; 4];
+            let mut ids = [0_u32; 4];
+
+            for k in 0..4 {
+                let c = face.corners[k];
+                let s1_off = if c.0 * face.t1.0 + c.1 * face.t1.1 + c.2 * face.t1.2 == 1 {
+                    1
+                } else {
+                    -1
+                };
+                let s2_off = if c.0 * face.t2.0 + c.1 * face.t2.1 + c.2 * face.t2.2 == 1 {
+                    1
+                } else {
+                    -1
+                };
+
+                let d1 = (face.t1.0 * s1_off, face.t1.1 * s1_off, face.t1.2 * s1_off);
+                let d2 = (face.t2.0 * s2_off, face.t2.1 * s2_off, face.t2.2 * s2_off);
+
+                let side1 = map.contains_key(&(adj.0 + d1.0, adj.1 + d1.1, adj.2 + d1.2));
+                let side2 = map.contains_key(&(adj.0 + d2.0, adj.1 + d2.1, adj.2 + d2.2));
+                let diag = map.contains_key(&(
+                    adj.0 + d1.0 + d2.0,
+                    adj.1 + d1.1 + d2.1,
+                    adj.2 + d1.2 + d2.2,
+                ));
+
+                let occ = if side1 && side2 {
+                    3u8
+                } else {
+                    side1 as u8 + side2 as u8 + diag as u8
+                };
+                ao[k] = match occ {
+                    0 => 1.0,
+                    1 => 0.83,
+                    2 => 0.68,
+                    _ => 0.54,
+                };
+
+                let mult = ao[k] * jitter_mult;
+                let final_rgb = [
+                    (base_rgb[0] * mult).max(0.0),
+                    (base_rgb[1] * mult).max(0.0),
+                    (base_rgb[2] * mult).max(0.0),
+                ];
+                let pos = Vec3::new(
+                    (x + c.0) as f32 * s,
+                    (y + c.1) as f32 * s,
+                    (z + c.2) as f32 * s,
+                );
+                ids[k] = m.push_vertex_colored(pos, normal_v, QUAD_UVS[k], final_rgb);
+            }
+
+            // Flip quad diagonal to avoid AO interpolation anisotropy artifacts.
+            if ao[0] + ao[2] > ao[1] + ao[3] {
+                m.push_tri(ids[0], ids[1], ids[2]);
+                m.push_tri(ids[0], ids[2], ids[3]);
+            } else {
+                m.push_tri(ids[1], ids[2], ids[3]);
+                m.push_tri(ids[1], ids[3], ids[0]);
+            }
+        }
+    }
+
+    m
+}
+
 fn triangulate_ear_clipping(pts: &[Vec2]) -> Vec<[usize; 3]> {
     let mut rem: Vec<usize> = (0..pts.len()).collect();
     let mut out = Vec::new();
@@ -656,5 +823,77 @@ fn glyph_5x7(c: char) -> [u8; 7] {
         '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
         ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
         _ => [0b00000; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn make_voxels_culls_hidden_faces_and_sets_material_flags() {
+        // Two adjacent voxels share 1 face -> 10 exposed quads = 20 tris, 40 verts.
+        let m = make_voxels(
+            &[
+                (0, 0, 0, [1.0, 0.5, 0.25]),
+                (1, 0, 0, [0.2, 0.4, 0.8]),
+                (0, 0, 0, [0.8, 0.8, 0.8]), // overwrites first cell
+            ],
+            0.5,
+            0.0,
+        );
+        assert!(m.material.voxel_seam);
+        assert_eq!(m.material.color, [1.0, 1.0, 1.0]);
+        assert_eq!(m.indices.len(), 20);
+        assert_eq!(m.positions.len(), 40);
+        assert_eq!(m.colors.len(), 40);
+        let bb = m.bbox();
+        assert!((bb.min - Vec3::ZERO).length() < 1e-5);
+        assert!((bb.max - Vec3::new(1.0, 0.5, 0.5)).length() < 1e-5);
+        assert!(m.analyze().watertight);
+        // Verify overwritten cell used [0.8, 0.8, 0.8].
+        assert!(m.colors.iter().any(|c| (c[0] - 0.8).abs() < 1e-5));
+    }
+
+    #[test]
+    fn make_voxels_computes_three_neighbor_ao_diagonal_flip_and_winding() {
+        // Floor voxel at (0,0,0) with two walls at (-1,1,0) and (0,1,1) -> corner (0,1,1) has occ=3 (0.54).
+        let m = make_voxels(
+            &[
+                (0, 0, 0, [1.0, 1.0, 1.0]),
+                (-1, 1, 0, [1.0, 1.0, 1.0]),
+                (0, 1, 1, [1.0, 1.0, 1.0]),
+            ],
+            1.0,
+            0.0,
+        );
+        let mut saw_occ3 = false;
+        for i in 0..m.positions.len() {
+            if m.normals[i] == Vec3::Y && m.positions[i] == Vec3::new(0.0, 1.0, 1.0) {
+                if (m.colors[i][0] - 0.54).abs() < 1e-5 {
+                    saw_occ3 = true;
+                }
+            }
+        }
+        assert!(saw_occ3, "expected corner AO occ=3 (0.54) on floor top corner");
+
+        // Verify all emitted triangles face outward matching vertex normals.
+        for &[a, b, c] in &m.indices {
+            let pa = m.positions[a as usize];
+            let pb = m.positions[b as usize];
+            let pc = m.positions[c as usize];
+            let gn = (pb - pa).cross(pc - pa).normalize();
+            assert!(
+                gn.dot(m.normals[a as usize]) > 0.999,
+                "triangle winding mismatch: geom={gn:?}, stored={:?}",
+                m.normals[a as usize]
+            );
+        }
+
+        // Verify jitter produces deterministic brightness variation.
+        let j1 = make_voxels(&[(0, 0, 0, [0.5, 0.5, 0.5]), (3, 2, -1, [0.5, 0.5, 0.5])], 0.2, 0.1);
+        let j2 = make_voxels(&[(3, 2, -1, [0.5, 0.5, 0.5]), (0, 0, 0, [0.5, 0.5, 0.5])], 0.2, 0.1);
+        assert_eq!(j1.colors, j2.colors);
+        assert_ne!(j1.colors[0], j1.colors[j1.colors.len() - 1]);
     }
 }

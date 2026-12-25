@@ -121,11 +121,20 @@ pub fn dsl_cheat_sheet() -> &'static str {
     r#"SONHADOR-PIPE DSL (compact reference)
 Comments: # or //   Statements separated by newline or ';'   Arithmetic: + - * /   Time: 1.5s or 1.5
 Scene:    scene duration=4.0 fps=24 bg=(0.05,0.07,0.11) floor=true
+          fog_color=(r,g,b) fog_start=10 fog_end=0 bloom=0 bloom_threshold=1.0
+          exposure=1.0 ambient=(r,g,b) ambient_intensity=0.35
 Modeling: name = <prim_or_node> | <mod> | ...   (multi-line pipes allowed with leading/trailing '|')
   Prims:  box(w,h,d) sphere(r,segs?) cyl(r,h,segs?) cone(r1,r2,h,segs?) torus(R,r,segs?,tube?)
           capsule(r,h,segs?) plane(w,d,segs?) prism(sides,r,h) pyramid(w,d,h)
           lathe([(r,y),...],segs?) extrude([(x,y),...],depth) loft([(y,rx,rz),...],segs?)
           sweep([(x,y,z),...],r,steps?,segs?,closed?) text3d("TXT",size?,depth?)
+          voxels(size=0.1,jitter=0.03) {
+            palette { r=(0.9,0.2,0.1) g=(0.2,0.8,0.2) }   # or: color k=(r,g,b)
+            fill (x0,y0,z0)..(x1,y1,z1) r [hollow=true]
+            clear (x0,y0,z0)..(x1,y1,z1)
+            set (x,y,z) g                                # '_' or none removes voxel
+            slice z=0 at=(0,0) [ "rr..", "..gg" ]        # '.'/space skip, '_' clear; also y=N, x=N
+          }
   Xform:  move(x,y,z) rot(rx,ry,rz) scale(s|sx,sy,sz) center() ground() align(axis,min|center|max,v)
           on(t,gap?) under(t,gap?) left_of(t,gap?) right_of(t,gap?) front_of(t,gap?) behind(t,gap?)
   Geo:    bevel(amt,sel?) shell(t) subdiv(lvl) smooth(iters?,fac?) mirror(axis?,merge?)
@@ -134,12 +143,13 @@ Modeling: name = <prim_or_node> | <mod> | ...   (multi-line pipes allowed with l
           noise(amp,freq,seed?) inflate(amt)
   CSG:    union(mesh) cut(mesh,at=(x,y,z)|[(x,y,z),...]) intersect(mesh)
   Look:   mat(name?,color=(r,g,b),metallic=0..1,roughness=0..1,emissive=(r,g,b),opacity=0..1,
-              pattern="solid|checker|stripes|grid|noise",color2=(r,g,b),scale=4)
+              pattern="solid|checker|stripes|grid|noise|brick|cobblestone",color2=(r,g,b),scale=4,
+              voxel_seam=true|false)
   Other:  morph("name",mesh_or_pipe) hidden() visible(bool)   (use 'self' inside morph for base mesh)
 Graph:    parent(child,parent|none)  pivot(node,x,y,z)  delete(node)
 Anim:     anim target [loop=once|loop|pingpong|true|false] {
             0.0s -> pos=(x,y,z) rot=(rx,ry,rz) scale=(sx,sy,sz) color=(r,g,b) emissive=(r,g,b)
-                    opacity=1.0 <morph>=0.5 ease=linear|step|ease_in|ease_out|ease_in_out|spring|bounce|elastic|cubic(x1,y1,x2,y2)
+                    opacity=1.0 visible=true <morph>=0.5 ease=linear|step|ease_in|ease_out|ease_in_out|spring|bounce|elastic|cubic(x1,y1,x2,y2)
           }  (target: node, bone, or arm.bone)
 Motion:   spin(node,axis=(0,1,0),speed=90)  orbit(node,center=(0,0,0),radius=3,speed=60,phase=0,axis=(0,1,0))
           oscillate(node,prop="pos",axis=(0,1,0),amp=0.3,freq=1,phase=0)
@@ -148,7 +158,7 @@ Motion:   spin(node,axis=(0,1,0),speed=90)  orbit(node,center=(0,0,0),radius=3,s
 Rig/IK:   rig r { bone b parent=none|p pos=(x,y,z) rot=(rx,ry,rz) length=1.0; ik b target=node|(x,y,z) pole=(x,y,z) }
           bind(node,r)
 FX/Cam:   particles name kind="sparks|fountain|snow|explosion|orbit_swarm|sparkle" origin=(x,y,z) count=40 size=0.04 speed=2 spread=0.5 gravity=3 lifetime=2 color=(r,g,b) emissive=(r,g,b)
-          camera { pos=(...) target=(...) fov=42 orbit=30 track=node; 0.0s -> pos=(...) target=(...) fov=45 ease=... }
+          camera { pos=(...) target=(...) fov=42 roll=0 orbit=30 track=node; 0.0s -> pos=(...) target=(...) fov=45 roll=-4 ease=step|... }
           light name kind="directional|point|spot" pos=(...) dir=(...) color=(...) intensity=1.4 shadow=true
 Strict:   EvalOptions{strict:true} rejects non-watertight/non-manifold meshes (plane exempt) and rolls back."#
 }
@@ -198,6 +208,7 @@ fn is_anim_active(anim: &NodeAnimation) -> bool {
         || !anim.color.is_empty()
         || !anim.emissive.is_empty()
         || !anim.opacity.is_empty()
+        || !anim.visible_keys.is_empty()
         || !anim.morphs.is_empty()
         || !anim.modifiers.is_empty()
 }
@@ -300,6 +311,7 @@ enum TokKind {
     Colon,
     Semi,
     Dot,
+    DotDot,
     LParen,
     RParen,
     LBracket,
@@ -400,10 +412,17 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 out.push(Token { kind: TokKind::Semi, line });
             }
             '.' => {
-                // Support leading-dot floats like `.5`
+                // Support range operator '..' and leading-dot floats like '.5'.
                 let mut look = chars.clone();
                 look.next();
-                if look.peek().map_or(false, |c| c.is_ascii_digit()) {
+                if look.peek() == Some(&'.') {
+                    chars.next();
+                    chars.next();
+                    out.push(Token {
+                        kind: TokKind::DotDot,
+                        line,
+                    });
+                } else if look.peek().map_or(false, |c| c.is_ascii_digit()) {
                     let (val, is_time) = lex_number(&mut chars, line)?;
                     out.push(Token {
                         kind: if is_time {
@@ -616,6 +635,37 @@ impl CallArgs {
 }
 
 #[derive(Debug, Clone)]
+enum VoxelStmt {
+    PaletteColor {
+        key: String,
+        color: [f32; 3],
+    },
+    Fill {
+        a: (i32, i32, i32),
+        b: (i32, i32, i32),
+        key: String,
+        hollow: bool,
+        line: usize,
+    },
+    Clear {
+        a: (i32, i32, i32),
+        b: (i32, i32, i32),
+    },
+    Set {
+        pos: (i32, i32, i32),
+        key: String,
+        line: usize,
+    },
+    Slice {
+        axis: char,
+        plane: i32,
+        at: (i32, i32),
+        rows: Vec<String>,
+        line: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
 enum Expr {
     Num(f64),
     Bool(bool),
@@ -627,6 +677,11 @@ enum Expr {
     Neg(Box<Expr>),
     BinOp(BinOp, Box<Expr>, Box<Expr>),
     Call { name: String, args: CallArgs },
+    Voxels {
+        args: CallArgs,
+        stmts: Vec<VoxelStmt>,
+        line: usize,
+    },
     Pipe(Vec<Expr>),
 }
 
@@ -836,7 +891,29 @@ impl Parser {
             }
             TokKind::Ident(id) => {
                 self.next();
-                if self.peek().kind == TokKind::LParen {
+                if id.eq_ignore_ascii_case("voxels") {
+                    let args = if self.peek().kind == TokKind::LParen {
+                        self.parse_call_args()?
+                    } else {
+                        CallArgs {
+                            pos: Vec::new(),
+                            kw: Vec::new(),
+                        }
+                    };
+                    self.skip_newlines();
+                    if self.peek().kind != TokKind::LBrace {
+                        return Err(format!(
+                            "Line {}: expected '{{' to open voxels block",
+                            self.line()
+                        ));
+                    }
+                    let stmts = self.parse_voxel_block(tok.line)?;
+                    Ok(Expr::Voxels {
+                        args,
+                        stmts,
+                        line: tok.line,
+                    })
+                } else if self.peek().kind == TokKind::LParen {
                     let args = self.parse_call_args()?;
                     Ok(Expr::Call { name: id, args })
                 } else {
@@ -942,6 +1019,211 @@ impl Parser {
             other => Err(format!("Line {}: expected timestamp, got {other:?}", tok.line)),
         }
     }
+
+    fn parse_voxel_key(&mut self, label: &str) -> Result<(String, usize), String> {
+        let tok = self.next();
+        match tok.kind {
+            TokKind::Ident(s) | TokKind::Str(s) => Ok((s, tok.line)),
+            TokKind::Num(n) => {
+                if (n - n.round()).abs() < 1e-9 {
+                    Ok((format!("{}", n.round() as i64), tok.line))
+                } else {
+                    Err(format!("Line {}: expected {label}, got float {n}", tok.line))
+                }
+            }
+            TokKind::Plus => Ok(("+".to_string(), tok.line)),
+            TokKind::Minus => Ok(("-".to_string(), tok.line)),
+            TokKind::Star => Ok(("*".to_string(), tok.line)),
+            TokKind::Slash => Ok(("/".to_string(), tok.line)),
+            TokKind::Colon => Ok((":".to_string(), tok.line)),
+            other => Err(format!("Line {}: expected {label}, got {other:?}", tok.line)),
+        }
+    }
+
+    fn parse_ivec2(&mut self, ctx: &str) -> Result<(i32, i32), String> {
+        let line = self.line();
+        let e = self.parse_primary_expr()?;
+        let v = expr_vec2(&e, line, ctx)?;
+        Ok((v.x.round() as i32, v.y.round() as i32))
+    }
+
+    fn parse_ivec3(&mut self, ctx: &str) -> Result<(i32, i32, i32), String> {
+        let line = self.line();
+        let e = self.parse_primary_expr()?;
+        let v = expr_vec3(&e, line, ctx)?;
+        Ok((v.x.round() as i32, v.y.round() as i32, v.z.round() as i32))
+    }
+
+    fn parse_voxel_block(&mut self, open_line: usize) -> Result<Vec<VoxelStmt>, String> {
+        self.expect(TokKind::LBrace, "'{'")?;
+        let mut stmts = Vec::new();
+        loop {
+            self.skip_separators();
+            if self.peek().kind == TokKind::RBrace {
+                self.next();
+                break;
+            }
+            if self.peek().kind == TokKind::Eof {
+                return Err(format!("Line {open_line}: unclosed voxels block"));
+            }
+            let (kw, kl) = self.expect_ident("voxel statement (palette|color|fill|clear|set|slice)")?;
+            match kw.to_ascii_lowercase().as_str() {
+                "palette" => {
+                    self.skip_newlines();
+                    self.expect(TokKind::LBrace, "'{'")?;
+                    loop {
+                        while matches!(
+                            self.peek().kind,
+                            TokKind::Newline | TokKind::Semi | TokKind::Comma
+                        ) {
+                            self.next();
+                        }
+                        if self.peek().kind == TokKind::RBrace {
+                            self.next();
+                            break;
+                        }
+                        if self.peek().kind == TokKind::Eof {
+                            return Err(format!("Line {kl}: unclosed palette block"));
+                        }
+                        let (key, el) = self.parse_voxel_key("palette key")?;
+                        self.expect(TokKind::Eq, "'='")?;
+                        let col_expr = self.parse_add_expr()?;
+                        let color = expr_rgb(&col_expr, el, "palette color")?;
+                        stmts.push(VoxelStmt::PaletteColor { key, color });
+                    }
+                }
+                "color" => {
+                    let (key, el) = self.parse_voxel_key("palette key")?;
+                    if self.peek().kind == TokKind::Eq {
+                        self.next();
+                    }
+                    let col_expr = self.parse_add_expr()?;
+                    let color = expr_rgb(&col_expr, el, "voxel color")?;
+                    stmts.push(VoxelStmt::PaletteColor { key, color });
+                }
+                "fill" => {
+                    let a = self.parse_ivec3("fill start")?;
+                    self.expect(TokKind::DotDot, "'..'")?;
+                    let b = self.parse_ivec3("fill end")?;
+                    let mut hollow = false;
+                    if matches!(self.peek().kind, TokKind::Ident(ref s) if s.eq_ignore_ascii_case("hollow"))
+                        && self.peek_offset(1).kind == TokKind::Eq
+                    {
+                        self.next();
+                        self.next();
+                        let he = self.parse_add_expr()?;
+                        hollow = expr_bool(&he, kl, "fill hollow")?;
+                    }
+                    let (key, _) = self.parse_voxel_key("fill palette key")?;
+                    while !self.at_stmt_end() {
+                        match self.peek().kind.clone() {
+                            TokKind::Ident(s) if s.eq_ignore_ascii_case("hollow") => {
+                                self.next();
+                                if self.peek().kind == TokKind::Eq {
+                                    self.next();
+                                    let he = self.parse_add_expr()?;
+                                    hollow = expr_bool(&he, kl, "fill hollow")?;
+                                } else {
+                                    hollow = true;
+                                }
+                            }
+                            TokKind::Comma => {
+                                self.next();
+                            }
+                            other => {
+                                return Err(format!(
+                                    "Line {kl}: unexpected token {other:?} in fill statement"
+                                ));
+                            }
+                        }
+                    }
+                    stmts.push(VoxelStmt::Fill {
+                        a,
+                        b,
+                        key,
+                        hollow,
+                        line: kl,
+                    });
+                }
+                "clear" => {
+                    let a = self.parse_ivec3("clear start")?;
+                    self.expect(TokKind::DotDot, "'..'")?;
+                    let b = self.parse_ivec3("clear end")?;
+                    stmts.push(VoxelStmt::Clear { a, b });
+                }
+                "set" => {
+                    let pos = self.parse_ivec3("set position")?;
+                    let (key, _) = self.parse_voxel_key("set palette key")?;
+                    stmts.push(VoxelStmt::Set { pos, key, line: kl });
+                }
+                "slice" => {
+                    let (axis_id, _) = self.expect_ident("slice axis (x, y, or z)")?;
+                    let axis = match axis_id.to_ascii_lowercase().as_str() {
+                        "x" => 'x',
+                        "y" => 'y',
+                        "z" => 'z',
+                        other => {
+                            return Err(format!(
+                                "Line {kl}: invalid slice axis '{other}' (expected x, y, or z)"
+                            ));
+                        }
+                    };
+                    self.expect(TokKind::Eq, "'='")?;
+                    let plane_expr = self.parse_add_expr()?;
+                    let plane = expr_i32(&plane_expr, kl, "slice plane")?;
+                    let mut at = (0i32, 0i32);
+                    if matches!(self.peek().kind, TokKind::Ident(ref s) if s.eq_ignore_ascii_case("at"))
+                    {
+                        self.next();
+                        if self.peek().kind == TokKind::Eq {
+                            self.next();
+                        }
+                        at = self.parse_ivec2("slice at")?;
+                    }
+                    self.skip_newlines();
+                    self.expect(TokKind::LBracket, "'['")?;
+                    let mut rows = Vec::new();
+                    loop {
+                        self.skip_newlines();
+                        if self.peek().kind == TokKind::RBracket {
+                            self.next();
+                            break;
+                        }
+                        if self.peek().kind == TokKind::Eof {
+                            return Err(format!("Line {kl}: unclosed '[' in slice"));
+                        }
+                        let tok = self.next();
+                        match tok.kind {
+                            TokKind::Str(s) => rows.push(s),
+                            other => {
+                                return Err(format!(
+                                    "Line {}: expected row string in slice, got {other:?}",
+                                    tok.line
+                                ));
+                            }
+                        }
+                        self.skip_newlines();
+                        if self.peek().kind == TokKind::Comma {
+                            self.next();
+                        }
+                    }
+                    stmts.push(VoxelStmt::Slice {
+                        axis,
+                        plane,
+                        at,
+                        rows,
+                        line: kl,
+                    });
+                }
+                other => {
+                    return Err(format!(
+                        "Line {kl}: unknown voxel statement '{other}' (expected palette|color|fill|clear|set|slice)"
+                    ));
+                }
+            }
+        }
+        Ok(stmts)
+    }
 }
 
 // ============================================================================
@@ -970,6 +1252,10 @@ fn expr_f32(expr: &Expr, line: usize, ctx: &str) -> Result<f32, String> {
         }
         _ => Err(format!("Line {line}: expected number for {ctx}, got {expr:?}")),
     }
+}
+
+fn expr_i32(expr: &Expr, line: usize, ctx: &str) -> Result<i32, String> {
+    Ok(expr_f32(expr, line, ctx)?.round() as i32)
 }
 
 fn expr_u32(expr: &Expr, line: usize, ctx: &str) -> Result<u32, String> {
@@ -1359,6 +1645,32 @@ impl<'a> EvalContext<'a> {
                 "floor" | "show_floor" => {
                     self.scene.show_floor = expr_bool(v, line, "scene floor")?;
                 }
+                "fog_color" | "fog" => {
+                    self.scene.fog_color = expr_rgb(v, line, "scene fog_color")?;
+                }
+                "fog_start" => {
+                    self.scene.fog_start = expr_f32(v, line, "scene fog_start")?;
+                }
+                "fog_end" => {
+                    self.scene.fog_end = expr_f32(v, line, "scene fog_end")?;
+                }
+                "bloom" | "bloom_strength" => {
+                    self.scene.bloom_strength = expr_f32(v, line, "scene bloom")?.max(0.0);
+                }
+                "bloom_threshold" => {
+                    self.scene.bloom_threshold =
+                        expr_f32(v, line, "scene bloom_threshold")?.max(0.0);
+                }
+                "exposure" => {
+                    self.scene.exposure = expr_f32(v, line, "scene exposure")?.max(0.01);
+                }
+                "ambient" | "ambient_color" => {
+                    self.scene.ambient_color = expr_rgb(v, line, "scene ambient")?;
+                }
+                "ambient_intensity" => {
+                    self.scene.ambient_intensity =
+                        expr_f32(v, line, "scene ambient_intensity")?.max(0.0);
+                }
                 other => {
                     return Err(format!("Line {line}: unknown scene property '{other}'"));
                 }
@@ -1712,6 +2024,7 @@ impl<'a> EvalContext<'a> {
         let mut color_keys = Vec::new();
         let mut emissive_keys = Vec::new();
         let mut opacity_keys = Vec::new();
+        let mut visible_keys = Vec::new();
         let mut morph_keys: HashMap<String, Vec<Keyframe<f32>>> = HashMap::new();
 
         loop {
@@ -1774,6 +2087,18 @@ impl<'a> EvalContext<'a> {
                         value: expr_f32(v, kl, "anim opacity")?,
                         easing,
                     }),
+                    "visible" | "vis" => {
+                        let vis = if expr_bool(v, kl, "anim visible")? {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        visible_keys.push(Keyframe {
+                            time,
+                            value: vis,
+                            easing,
+                        });
+                    }
                     _ => {
                         let w = expr_f32(v, kl, &format!("morph '{k}'"))?;
                         morph_keys.entry(k.clone()).or_default().push(Keyframe {
@@ -1817,6 +2142,10 @@ impl<'a> EvalContext<'a> {
         if !opacity_keys.is_empty() {
             sort_f(&mut opacity_keys);
             anim.opacity = opacity_keys;
+        }
+        if !visible_keys.is_empty() {
+            sort_f(&mut visible_keys);
+            anim.visible_keys = visible_keys;
         }
         for (mname, mut keys) in morph_keys {
             sort_f(&mut keys);
@@ -1932,6 +2261,7 @@ impl<'a> EvalContext<'a> {
         let mut pos_keys = Vec::new();
         let mut target_keys = Vec::new();
         let mut fov_keys = Vec::new();
+        let mut roll_keys = Vec::new();
 
         loop {
             self.parser.skip_separators();
@@ -1974,6 +2304,11 @@ impl<'a> EvalContext<'a> {
                             value: expr_f32(v, kl, "camera fov")?,
                             easing,
                         }),
+                        "roll" | "roll_deg" => roll_keys.push(Keyframe {
+                            time,
+                            value: expr_f32(v, kl, "camera roll")?,
+                            easing,
+                        }),
                         other => {
                             return Err(format!(
                                 "Line {kl}: unknown camera keyframe property '{other}'"
@@ -1997,6 +2332,9 @@ impl<'a> EvalContext<'a> {
                         }
                         "fov" | "fov_deg" => {
                             self.scene.camera.fov_deg = expr_f32(v, kl, "camera fov")?;
+                        }
+                        "roll" | "roll_deg" => {
+                            self.scene.camera.roll_deg = expr_f32(v, kl, "camera roll")?;
                         }
                         "orbit" | "orbit_deg_per_sec" => {
                             self.scene.camera.orbit_deg_per_sec =
@@ -2024,6 +2362,10 @@ impl<'a> EvalContext<'a> {
         if !fov_keys.is_empty() {
             fov_keys.sort_by(|a, b| a.time.total_cmp(&b.time));
             self.scene.camera.fov_keys = fov_keys;
+        }
+        if !roll_keys.is_empty() {
+            roll_keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+            self.scene.camera.roll_keys = roll_keys;
         }
         Ok(())
     }
@@ -2268,6 +2610,7 @@ impl<'a> EvalContext<'a> {
                 Ok(cur)
             }
             Expr::Call { name, args } => self.eval_primitive(name, args, line),
+            Expr::Voxels { args, stmts, line: vline } => self.eval_voxels(args, stmts, *vline),
             Expr::Ident(name) | Expr::Str(name) => {
                 if matches!(name.as_str(), "self" | "_") {
                     if let Some(sm) = self_mesh {
@@ -2294,6 +2637,139 @@ impl<'a> EvalContext<'a> {
             }
             _ => Err(format!("Line {line}: expected primitive or node mesh expression")),
         }
+    }
+
+    fn eval_voxels(
+        &self,
+        args: &CallArgs,
+        stmts: &[VoxelStmt],
+        line: usize,
+    ) -> Result<MeshVal, String> {
+        let size = match args.get(0, &["size", "voxel_size"]) {
+            Some(e) => expr_f32(e, line, "voxels size")?,
+            None => 0.1,
+        };
+        let jitter = match args.get(1, &["jitter"]) {
+            Some(e) => expr_f32(e, line, "voxels jitter")?,
+            None => 0.03,
+        };
+
+        let is_clear_key = |k: &str| {
+            k == "_" || k.eq_ignore_ascii_case("none") || k.eq_ignore_ascii_case("null")
+        };
+
+        let mut palette: HashMap<String, [f32; 3]> = HashMap::new();
+        let mut grid: HashMap<(i32, i32, i32), [f32; 3]> = HashMap::new();
+
+        for stmt in stmts {
+            match stmt {
+                VoxelStmt::PaletteColor { key, color } => {
+                    palette.insert(key.clone(), *color);
+                }
+                VoxelStmt::Set { pos, key, line: sl } => {
+                    if is_clear_key(key) {
+                        grid.remove(pos);
+                    } else {
+                        let &col = palette.get(key).ok_or_else(|| {
+                            format!("Line {sl}: unknown voxel palette key '{key}'")
+                        })?;
+                        grid.insert(*pos, col);
+                    }
+                }
+                VoxelStmt::Fill {
+                    a,
+                    b,
+                    key,
+                    hollow,
+                    line: sl,
+                } => {
+                    let (lx, hx) = (a.0.min(b.0), a.0.max(b.0));
+                    let (ly, hy) = (a.1.min(b.1), a.1.max(b.1));
+                    let (lz, hz) = (a.2.min(b.2), a.2.max(b.2));
+                    let clear = is_clear_key(key);
+                    let col = if clear {
+                        [0.0; 3]
+                    } else {
+                        *palette.get(key).ok_or_else(|| {
+                            format!("Line {sl}: unknown voxel palette key '{key}'")
+                        })?
+                    };
+                    for x in lx..=hx {
+                        for y in ly..=hy {
+                            for z in lz..=hz {
+                                if *hollow
+                                    && x != lx
+                                    && x != hx
+                                    && y != ly
+                                    && y != hy
+                                    && z != lz
+                                    && z != hz
+                                {
+                                    continue;
+                                }
+                                if clear {
+                                    grid.remove(&(x, y, z));
+                                } else {
+                                    grid.insert((x, y, z), col);
+                                }
+                            }
+                        }
+                    }
+                }
+                VoxelStmt::Clear { a, b } => {
+                    let (lx, hx) = (a.0.min(b.0), a.0.max(b.0));
+                    let (ly, hy) = (a.1.min(b.1), a.1.max(b.1));
+                    let (lz, hz) = (a.2.min(b.2), a.2.max(b.2));
+                    for x in lx..=hx {
+                        for y in ly..=hy {
+                            for z in lz..=hz {
+                                grid.remove(&(x, y, z));
+                            }
+                        }
+                    }
+                }
+                VoxelStmt::Slice {
+                    axis,
+                    plane,
+                    at,
+                    rows,
+                    line: sl,
+                } => {
+                    let num_rows = rows.len() as i32;
+                    for (ri, row) in rows.iter().enumerate() {
+                        for (ci, ch) in row.chars().enumerate() {
+                            if ch == '.' || ch == ' ' {
+                                continue;
+                            }
+                            let coord = match axis {
+                                'z' => (at.0 + ci as i32, at.1 + (num_rows - 1 - ri as i32), *plane),
+                                'y' => (at.0 + ci as i32, *plane, at.1 + ri as i32),
+                                'x' => (*plane, at.1 + (num_rows - 1 - ri as i32), at.0 + ci as i32),
+                                _ => unreachable!(),
+                            };
+                            if ch == '_' {
+                                grid.remove(&coord);
+                            } else {
+                                let k = ch.to_string();
+                                let &col = palette.get(&k).ok_or_else(|| {
+                                    format!("Line {sl}: unknown voxel palette key '{k}' in slice")
+                                })?;
+                                grid.insert(coord, col);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let cells: Vec<(i32, i32, i32, [f32; 3])> =
+            grid.into_iter().map(|((x, y, z), c)| (x, y, z, c)).collect();
+        let mesh = primitives::make_voxels(&cells, size, jitter);
+        Ok(MeshVal {
+            mesh,
+            visible: true,
+            is_plane: false,
+        })
     }
 
     fn eval_primitive(&self, name: &str, args: &CallArgs, line: usize) -> Result<MeshVal, String> {
@@ -2842,6 +3318,9 @@ impl<'a> EvalContext<'a> {
                 }
                 if let Some(e) = args.get_kw(&["color", "albedo", "rgb"]) {
                     mat.color = expr_rgb(e, line, "mat color")?;
+                } else if !val.mesh.colors.is_empty() {
+                    // Preserve vertex colors instead of overriding with a default solid tint.
+                    mat.color = [1.0, 1.0, 1.0];
                 }
                 if let Some(e) = args.get_kw(&["metallic", "metal"]) {
                     mat.metallic = expr_f32(e, line, "mat metallic")?.clamp(0.0, 1.0);
@@ -2854,6 +3333,9 @@ impl<'a> EvalContext<'a> {
                 }
                 if let Some(e) = args.get_kw(&["opacity", "alpha"]) {
                     mat.opacity = expr_f32(e, line, "mat opacity")?.clamp(0.0, 1.0);
+                }
+                if let Some(e) = args.get_kw(&["voxel_seam", "seam"]) {
+                    mat.voxel_seam = expr_bool(e, line, "mat voxel_seam")?;
                 }
                 if let Some(pat_expr) = args.get_kw(&["pattern", "tex"]) {
                     let pat_name = expr_str(pat_expr, line, "mat pattern")?;
@@ -2871,6 +3353,10 @@ impl<'a> EvalContext<'a> {
                         "stripes" | "stripe" => ProceduralPattern::Stripes { scale, color2 },
                         "grid" => ProceduralPattern::Grid { scale, color2 },
                         "noise" => ProceduralPattern::Noise { scale, color2 },
+                        "brick" | "bricks" => ProceduralPattern::Brick { scale, color2 },
+                        "cobblestone" | "cobble" | "cobbles" => {
+                            ProceduralPattern::Cobblestone { scale, color2 }
+                        }
                         other => {
                             return Err(format!("Line {line}: unknown material pattern '{other}'"));
                         }
@@ -3103,5 +3589,131 @@ mod tests {
         let err = eval_script("a = box(1, 1, 1)\nb = unknown_prim(1)\n", &EvalOptions::default())
             .expect_err("unknown primitive should fail");
         assert!(err.contains("Line 2"), "got error: {err}");
+    }
+
+    #[test]
+    fn voxels_dsl_palette_fill_clear_slice_and_mat_preservation() {
+        let script = r#"
+        head = voxels(size=0.5, jitter=0.0) {
+            palette {
+                b = (0.2, 0.3, 0.8)
+                e = (1.0, 0.9, 0.2)
+                r = (0.9, 0.2, 0.2)
+            }
+            color g = (0.2, 0.8, 0.3)
+            fill (2, 2, 2)..(0, 0, 0) b hollow=true
+            clear (1, 1, 2)..(1, 1, 2)
+            set (1, 1, 0) _
+            slice z=2 at=(0, 0) [
+                "r.r",
+                ".e.",
+                "..."
+            ]
+            slice y=3 at=(0, 0) [
+                "g.."
+            ]
+            slice x=3 at=(0, 0) [
+                "g",
+                "r"
+            ]
+        } | move(1.0, 0.0, 0.0) | mat("hero_vox", roughness=0.7)
+        no_seam = voxels {
+            color w = (1, 1, 1)
+            set (0, 0, 0) w
+        } | mat(voxel_seam=false)
+        wall = box(2, 2, 0.2) | mat("wall", color=(0.6, 0.2, 0.15), pattern="brick", color2=(0.8, 0.8, 0.75), scale=4)
+        road = box(4, 0.2, 4) | mat("road", color=(0.25, 0.26, 0.3), pattern="cobblestone", color2=(0.05, 0.05, 0.06), scale=6)
+        "#;
+        let res = eval_script(script, &EvalOptions::default()).expect("voxels DSL should parse");
+        let head = res.scene.get_node("head").unwrap().mesh.as_ref().unwrap();
+        assert!(!head.colors.is_empty());
+        assert_eq!(head.colors.len(), head.positions.len());
+        assert!(head.material.voxel_seam);
+        assert_eq!(head.material.color, [1.0, 1.0, 1.0]);
+        assert!((head.material.roughness - 0.7).abs() < 1e-5);
+        // Moved by +1.0 along X: x=0..4 voxels at size=0.5 span [1.0, 3.0]
+        let bb = head.bbox();
+        assert!((bb.min.x - 1.0).abs() < 1e-5);
+        assert!((bb.max.x - 3.0).abs() < 1e-5);
+        // Verify slice z=2 row0 ('r' at y=2) and row1 ('e' at y=1) landed on top and middle respectively.
+        assert!(head.positions.iter().enumerate().any(|(i, p)| {
+            p.z == 1.5 && p.y >= 1.0 && head.colors[i][0] > 0.8 && head.colors[i][1] < 0.3
+        }));
+        assert!(head.positions.iter().enumerate().any(|(i, p)| {
+            p.z == 1.5 && p.y >= 0.5 && p.y <= 1.0 && head.colors[i][0] > 0.8 && head.colors[i][1] > 0.7
+        }));
+        // Verify explicit voxel_seam=false override.
+        let no_seam = res.scene.get_node("no_seam").unwrap().mesh.as_ref().unwrap();
+        assert!(!no_seam.material.voxel_seam);
+        assert!(matches!(
+            res.scene.get_node("wall").unwrap().mesh.as_ref().unwrap().material.pattern,
+            ProceduralPattern::Brick { .. }
+        ));
+        assert!(matches!(
+            res.scene.get_node("road").unwrap().mesh.as_ref().unwrap().material.pattern,
+            ProceduralPattern::Cobblestone { .. }
+        ));
+    }
+
+    #[test]
+    fn scene_atmosphere_camera_roll_hard_cut_and_anim_visible() {
+        let script = r#"
+        scene {
+            duration = 4.0
+            fps = 24
+            fog_color = (0.04, 0.05, 0.1)
+            fog_start = 6.0
+            fog_end = 28.0
+            bloom = 0.45
+            bloom_threshold = 0.85
+            exposure = 1.25
+            ambient = (0.2, 0.25, 0.4)
+            ambient_intensity = 0.5
+        }
+        prop = box(1, 1, 1)
+        anim prop {
+            0.0s -> visible=true ease=step
+            1.5s -> visible=0 ease=step
+            3.0s -> visible=true
+        }
+        camera {
+            pos = (0, 2, 8)
+            target = (0, 1, 0)
+            fov = 45
+            roll = 3.0
+            0.0s -> pos=(0, 2, 8) target=(0, 1, 0) fov=45 roll=-4 ease=step
+            2.0s -> pos=(5, 3, 2) target=(0, 1, 0) fov=32 roll=5 ease=linear
+        }
+        "#;
+        let res = eval_script(script, &EvalOptions::default()).expect("atmosphere/camera script");
+        let e0 = res.scene.evaluate(0.5);
+        assert_eq!(e0.fog_color, Vec3::new(0.04, 0.05, 0.1));
+        assert!((e0.fog_start - 6.0).abs() < 1e-5);
+        assert!((e0.fog_end - 28.0).abs() < 1e-5);
+        assert!((e0.bloom_strength - 0.45).abs() < 1e-5);
+        assert!((e0.bloom_threshold - 0.85).abs() < 1e-5);
+        assert!((e0.exposure - 1.25).abs() < 1e-5);
+        assert_eq!(e0.ambient_color, Vec3::new(0.2, 0.25, 0.4));
+        assert!((e0.ambient_intensity - 0.5).abs() < 1e-5);
+        assert_eq!(e0.camera.position, Vec3::new(0.0, 2.0, 8.0));
+        assert!((e0.camera.fov_deg - 45.0).abs() < 1e-5);
+        assert!((e0.camera.roll_deg - (-4.0)).abs() < 1e-5);
+        assert_eq!(e0.instances.len(), 1);
+
+        // Just before hard cut at 2.0s: still at shot 1, and prop hidden at t=1.9s
+        let e_pre = res.scene.evaluate(1.9);
+        assert_eq!(e_pre.camera.position, Vec3::new(0.0, 2.0, 8.0));
+        assert!((e_pre.camera.roll_deg - (-4.0)).abs() < 1e-5);
+        assert!(e_pre.instances.is_empty());
+
+        // At exact hard cut 2.0s: snapped to shot 2
+        let e_cut = res.scene.evaluate(2.0);
+        assert_eq!(e_cut.camera.position, Vec3::new(5.0, 3.0, 2.0));
+        assert!((e_cut.camera.fov_deg - 32.0).abs() < 1e-5);
+        assert!((e_cut.camera.roll_deg - 5.0).abs() < 1e-5);
+
+        // Prop visible again at 3.0s
+        let e_end = res.scene.evaluate(3.0);
+        assert_eq!(e_end.instances.len(), 1);
     }
 }
