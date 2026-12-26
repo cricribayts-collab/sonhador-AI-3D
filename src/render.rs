@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use std::f32::consts::{FRAC_1_PI, PI};
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 // ============================================================================
@@ -424,11 +424,13 @@ pub fn render_video_ffmpeg(
 
     // libx264/libvpx with yuv420p require even frame dimensions.
     let (w, h) = match ext.as_str() {
-        "mp4" | "webm" => (((cfg.width.max(2)) + 1) & !1, ((cfg.height.max(2)) + 1) & !1),
+        "mp4" | "webm" | "mov" | "mkv" => {
+            (((cfg.width.max(2)) + 1) & !1, ((cfg.height.max(2)) + 1) & !1)
+        }
         "gif" => (cfg.width.max(2), cfg.height.max(2)),
         other => {
             return Err(format!(
-                "Unsupported video format '.{other}'. Expected .mp4, .webm, or .gif"
+                "Unsupported video format '.{other}'. Expected .mp4, .webm, .mov, .mkv, or .gif"
             ));
         }
     };
@@ -439,6 +441,36 @@ pub fn render_video_ffmpeg(
                 .map_err(|e| format!("Failed to create output directory '{}': {e}", parent.display()))?;
         }
     }
+
+    struct TempFileGuard(Option<PathBuf>);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    let needs_audio_mux = !scene.audio_tracks.is_empty() && ext != "gif";
+    let video_target: PathBuf = if needs_audio_mux {
+        let stem = out_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("render");
+        let temp_name = format!("{stem}_video_only.{ext}");
+        match out_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(temp_name),
+            _ => PathBuf::from(temp_name),
+        }
+    } else {
+        out_path.to_path_buf()
+    };
+    let _temp_guard = TempFileGuard(if needs_audio_mux {
+        Some(video_target.clone())
+    } else {
+        None
+    });
 
     let frame_cfg = RenderConfig {
         width: w,
@@ -465,7 +497,7 @@ pub fn render_video_ffmpeg(
     ]);
 
     match ext.as_str() {
-        "mp4" => {
+        "mp4" | "mov" => {
             cmd.args([
                 "-c:v",
                 "libx264",
@@ -473,6 +505,18 @@ pub fn render_video_ffmpeg(
                 "yuv420p",
                 "-movflags",
                 "+faststart",
+                "-crf",
+                "18",
+                "-preset",
+                "medium",
+            ]);
+        }
+        "mkv" => {
+            cmd.args([
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
                 "-crf",
                 "18",
                 "-preset",
@@ -502,7 +546,7 @@ pub fn render_video_ffmpeg(
         _ => unreachable!(),
     }
 
-    cmd.arg(out_path)
+    cmd.arg(&video_target)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -563,6 +607,10 @@ pub fn render_video_ffmpeg(
             "ffmpeg exited with status {}: {stderr}",
             output.status
         ));
+    }
+
+    if needs_audio_mux {
+        crate::audio::mux_scene_audio(scene, &video_target, out_path)?;
     }
 
     Ok(frame_count)
@@ -2410,8 +2458,8 @@ fn sample_sky_gradient(
     };
 
     if eval.fog_end > eval.fog_start && eval.fog_end > 0.0 {
-        let horizon_band = (1.0 - h.abs()).powi(3);
-        base = base.lerp(eval.fog_color, horizon_band * 0.65);
+        let horizon_band = (1.0 - h.abs()).powi(2);
+        base = base.lerp(eval.fog_color, horizon_band * 0.75);
     }
 
     // Gentle atmospheric studio lift toward key direction when directional key is active.

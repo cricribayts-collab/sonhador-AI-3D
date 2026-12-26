@@ -2368,3 +2368,38 @@ camera {
     21.50s -> pos=(-0.55, 1.40, 0.66) target=(-0.55, 1.68, -1.15) fov=44 roll=-3
 }
 
+
+# ============================================================================
+# SOUNDTRACK & PROCEDURAL FOLEY SFX (Synced to all 5 camera cuts!)
+# ============================================================================
+# Midnight atmosphere bed
+audio bgm_drone synth="dark_drone" at=0.0s duration=21.5s volume=0.38 pitch=0.92 fade_in=1.2s fade_out=1.2s
+audio bgm_rain  synth="rain"       at=0.0s duration=21.5s volume=0.22 fade_in=0.8s fade_out=1.0s
+audio bgm_wind  synth="wind"       at=0.0s duration=21.5s volume=0.16 pan=-0.25 fade_in=1.5s fade_out=1.0s
+
+# Shot 1 (0.0s - 4.75s): Wet cobblestone footsteps as boy walks down the alley
+audio step_1 synth="wet_step" at=0.35s volume=0.58 pitch=0.96 pan=0.22
+audio step_2 synth="wet_step" at=0.92s volume=0.56 pitch=1.04 pan=0.18
+audio step_3 synth="wet_step" at=1.50s volume=0.58 pitch=0.94 pan=0.20
+audio step_4 synth="wet_step" at=2.08s volume=0.55 pitch=1.06 pan=0.16
+audio step_5 synth="wet_step" at=2.66s volume=0.52 pitch=0.98 pan=0.18
+audio step_6 synth="wet_step" at=3.26s volume=0.46 pitch=1.02 pan=0.15
+audio step_7 synth="wet_step" at=3.88s volume=0.38 pitch=0.92 pan=0.14
+
+# Shot 2 (4.75s - 9.80s): Tense heartbeat during boy close-up
+audio heart_tense synth="heartbeat" at=5.00s duration=4.7s volume=0.55 pitch=1.05 fade_in=0.4s fade_out=0.3s
+
+# Shot 3 (9.80s - 15.80s): Hooded figure turns around -> Skull reveal sting -> Jaw drops roaring!
+audio turn_whoosh  synth="whoosh"       at=10.55s duration=0.95s volume=0.52 pitch=0.85 pan=-0.1
+audio skull_sting  synth="horror_sting" at=11.35s duration=2.50s volume=0.82 pitch=1.00
+audio jaw_roar_1   synth="monster_roar" at=12.55s duration=3.10s volume=0.88 pitch=0.95 fade_out=0.3s
+
+# Shot 4 (15.80s - 16.90s): Boy startled recoil gasp + sharp hit
+audio boy_gasp     synth="gasp"         at=15.82s duration=0.55s volume=0.78 pitch=1.12 pan=0.1
+audio recoil_hit   synth="impact"       at=15.80s duration=0.70s volume=0.65 pitch=1.10
+
+# Shot 5 (16.90s - 21.50s): Climax lunge — massive impact, whoosh & roaring skull!
+audio lunge_hit    synth="impact"       at=16.90s duration=1.10s volume=0.88 pitch=0.82
+audio lunge_roar   synth="monster_roar" at=17.05s duration=4.20s volume=0.95 pitch=0.88 fade_out=0.45s
+audio lunge_whoosh synth="whoosh"       at=19.60s duration=1.20s volume=0.68 pitch=0.75
+audio final_boom   synth="horror_sting" at=20.20s duration=1.30s volume=0.72 pitch=0.85 fade_out=0.4s

@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod dsl;
 pub mod export;
 pub mod math;

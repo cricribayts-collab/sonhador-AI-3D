@@ -1054,6 +1054,26 @@ fn default_ambient_intensity() -> f32 {
     0.35
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum AudioSource {
+    File(String),
+    Synth(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioTrack {
+    pub name: String,
+    pub source: AudioSource,
+    pub start: f32,
+    pub duration: Option<f32>,
+    pub volume: f32,
+    pub pitch: f32,
+    pub pan: f32,
+    pub fade_in: f32,
+    pub fade_out: f32,
+    pub loop_audio: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scene {
     pub duration: f32,
@@ -1079,6 +1099,8 @@ pub struct Scene {
     pub nodes: Vec<SceneNode>,
     pub armatures: Vec<Armature>,
     pub emitters: Vec<ParticleEmitter>,
+    #[serde(default)]
+    pub audio_tracks: Vec<AudioTrack>,
     pub camera: Camera,
     pub lights: Vec<Light>,
 }
@@ -1230,6 +1252,7 @@ impl Scene {
             nodes: Vec::new(),
             armatures: Vec::new(),
             emitters: Vec::new(),
+            audio_tracks: Vec::new(),
             camera: Camera::default(),
             lights: default_studio_lights(),
         }

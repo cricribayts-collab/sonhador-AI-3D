@@ -1,6 +1,6 @@
 [package]
 name = "sonhador"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 description = "Sonhador — Motor 3D e de Animação ultraleve em Rust projetado para Agentes de IA"
 license = "MIT"

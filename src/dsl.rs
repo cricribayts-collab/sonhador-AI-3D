@@ -3,8 +3,8 @@ use crate::mesh::{Material, Mesh, MorphTarget, ProceduralPattern};
 use crate::modifiers::{self, AlignMode, Side};
 use crate::primitives;
 use crate::scene::{
-    Armature, Bone, IkConstraint, Keyframe, Light, LightKind, LoopMode, MotionModifier,
-    NodeAnimation, ParticleEmitter, ParticleKind, Scene, SceneNode,
+    Armature, AudioSource, AudioTrack, Bone, IkConstraint, Keyframe, Light, LightKind, LoopMode,
+    MotionModifier, NodeAnimation, ParticleEmitter, ParticleKind, Scene, SceneNode,
 };
 use glam::{Mat4, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -160,6 +160,8 @@ Rig/IK:   rig r { bone b parent=none|p pos=(x,y,z) rot=(rx,ry,rz) length=1.0; ik
 FX/Cam:   particles name kind="sparks|fountain|snow|explosion|orbit_swarm|sparkle" origin=(x,y,z) count=40 size=0.04 speed=2 spread=0.5 gravity=3 lifetime=2 color=(r,g,b) emissive=(r,g,b)
           camera { pos=(...) target=(...) fov=42 roll=0 orbit=30 track=node; 0.0s -> pos=(...) target=(...) fov=45 roll=-4 ease=step|... }
           light name kind="directional|point|spot" pos=(...) dir=(...) color=(...) intensity=1.4 shadow=true
+Audio:    audio name synth="dark_drone|rain|wind|footstep|heartbeat|horror_sting|monster_roar|gasp|whoosh|impact|chime|laser|beep|tone" at=0s duration=.. volume=1 pitch=1 pan=0 fade_in=0s fade_out=0s loop=false
+          audio name file="path.mp3|wav" at=0s duration=.. volume=1 pan=0 fade_in=0s fade_out=0s loop=false
 Strict:   EvalOptions{strict:true} rejects non-watertight/non-manifold meshes (plane exempt) and rolls back."#
 }
 
@@ -1595,6 +1597,7 @@ impl<'a> EvalContext<'a> {
             "camera" => self.eval_camera_block(),
             "light" => self.eval_light_stmt(),
             "particles" => self.eval_particles_stmt(),
+            "audio" => self.eval_audio_stmt(),
             "parent" | "pivot" | "delete" | "remove" | "bind" | "spin" | "orbit"
             | "oscillate" | "follow_path" | "look_at" | "bounce_physics" => {
                 self.parser.next(); // keyword
@@ -2508,6 +2511,118 @@ impl<'a> EvalContext<'a> {
         Ok(())
     }
 
+    fn eval_audio_stmt(&mut self) -> Result<(), String> {
+        let (_, line) = self.parser.expect_ident("audio")?;
+        let name = match self.parser.peek().kind.clone() {
+            TokKind::Ident(s) => {
+                if self.parser.peek_offset(1).kind == TokKind::Eq {
+                    return Err(format!(
+                        "Line {line}: expected audio track name before '{s}='"
+                    ));
+                }
+                self.parser.next();
+                s
+            }
+            TokKind::Str(s) => {
+                self.parser.next();
+                s
+            }
+            other => {
+                return Err(format!(
+                    "Line {}: expected audio track name, got {other:?}",
+                    self.parser.peek().line
+                ));
+            }
+        };
+        let pairs = self.parser.parse_kv_pairs_until_eol()?;
+
+        let mut source: Option<AudioSource> = None;
+        let mut start = 0.0_f32;
+        let mut duration: Option<f32> = None;
+        let mut volume = 1.0_f32;
+        let mut pitch = 1.0_f32;
+        let mut pan = 0.0_f32;
+        let mut fade_in = 0.0_f32;
+        let mut fade_out = 0.0_f32;
+        let mut loop_audio = false;
+
+        for (k, v) in &pairs {
+            match k.to_ascii_lowercase().as_str() {
+                "synth" | "preset" | "sfx" => {
+                    if matches!(source, Some(AudioSource::File(_))) {
+                        return Err(format!(
+                            "Line {line}: audio '{name}' cannot specify both synth= and file="
+                        ));
+                    }
+                    let s = expr_str(v, line, "audio synth")?;
+                    if s.trim().is_empty() {
+                        return Err(format!(
+                            "Line {line}: audio '{name}' synth= cannot be empty"
+                        ));
+                    }
+                    source = Some(AudioSource::Synth(s));
+                }
+                "file" | "path" | "src" => {
+                    if matches!(source, Some(AudioSource::Synth(_))) {
+                        return Err(format!(
+                            "Line {line}: audio '{name}' cannot specify both synth= and file="
+                        ));
+                    }
+                    let f = expr_str(v, line, "audio file")?;
+                    if f.trim().is_empty() {
+                        return Err(format!(
+                            "Line {line}: audio '{name}' file= cannot be empty"
+                        ));
+                    }
+                    source = Some(AudioSource::File(f));
+                }
+                "at" | "start" => start = expr_f32(v, line, "audio at")?.max(0.0),
+                "duration" | "dur" => {
+                    if matches!(v, Expr::None) {
+                        duration = None;
+                    } else {
+                        duration = Some(expr_f32(v, line, "audio duration")?.max(0.0));
+                    }
+                }
+                "volume" | "vol" => volume = expr_f32(v, line, "audio volume")?.max(0.0),
+                "pitch" => pitch = expr_f32(v, line, "audio pitch")?.max(0.01),
+                "pan" => pan = expr_f32(v, line, "audio pan")?.clamp(-1.0, 1.0),
+                "fade_in" => fade_in = expr_f32(v, line, "audio fade_in")?.max(0.0),
+                "fade_out" => fade_out = expr_f32(v, line, "audio fade_out")?.max(0.0),
+                "loop" | "loop_audio" => loop_audio = expr_bool(v, line, "audio loop")?,
+                other => return Err(format!("Line {line}: unknown audio property '{other}'")),
+            }
+        }
+
+        let source = source.ok_or_else(|| {
+            format!("Line {line}: audio '{name}' requires either synth= or file=")
+        })?;
+
+        let track = AudioTrack {
+            name: name.clone(),
+            source,
+            start,
+            duration,
+            volume,
+            pitch,
+            pan,
+            fade_in,
+            fade_out,
+            loop_audio,
+        };
+        if let Some(existing) = self
+            .scene
+            .audio_tracks
+            .iter_mut()
+            .find(|t| t.name == name)
+        {
+            *existing = track;
+        } else {
+            self.scene.audio_tracks.push(track);
+        }
+        Ok(())
+    }
+
     fn find_anim_mut(&mut self, target: &str, line: usize) -> Result<&mut NodeAnimation, String> {
         if let Some((arm_name, bone_name)) = target.split_once('.') {
             let arm = self
@@ -3143,6 +3258,9 @@ impl<'a> EvalContext<'a> {
                 };
                 val.mesh = modifiers::smooth_laplacian(&val.mesh, iters, factor);
             }
+            "flat" | "faceted" => {
+                val.mesh.recompute_flat_normals();
+            }
             "mirror" => {
                 let axis = match args.get(0, &["axis"]) {
                     Some(e) => expr_axis(e, line, "mirror axis")?,
@@ -3715,5 +3833,76 @@ mod tests {
         // Prop visible again at 3.0s
         let e_end = res.scene.evaluate(3.0);
         assert_eq!(e_end.instances.len(), 1);
+    }
+
+    #[test]
+    fn audio_dsl_synth_file_aliases_upsert_and_validation() {
+        let script = r#"
+        audio bgm synth="dark_drone" at=0.0s duration=21.5s volume=0.4 pitch=1.0 pan=-0.25 fade_in=1.0s fade_out=1.5s loop=true
+        audio theme file="music.mp3" start=1.5s dur=10.0s vol=0.5 pan=0.35 fade_in=0.5s fade_out=1.0s loop_audio=true
+        audio sfx preset="horror_sting" at=4.2s
+        "#;
+        let mut scene = Scene::new();
+        let res = eval_into_scene(&mut scene, script, &EvalOptions::default())
+            .expect("audio DSL should parse");
+        assert_eq!(res.scene.audio_tracks.len(), 3);
+
+        let bgm = &res.scene.audio_tracks[0];
+        assert_eq!(bgm.name, "bgm");
+        assert_eq!(bgm.source, AudioSource::Synth("dark_drone".to_string()));
+        assert!((bgm.start - 0.0).abs() < 1e-5);
+        assert_eq!(bgm.duration, Some(21.5));
+        assert!((bgm.volume - 0.4).abs() < 1e-5);
+        assert!((bgm.pitch - 1.0).abs() < 1e-5);
+        assert!((bgm.pan - (-0.25)).abs() < 1e-5);
+        assert!((bgm.fade_in - 1.0).abs() < 1e-5);
+        assert!((bgm.fade_out - 1.5).abs() < 1e-5);
+        assert!(bgm.loop_audio);
+
+        let theme = &res.scene.audio_tracks[1];
+        assert_eq!(theme.name, "theme");
+        assert_eq!(theme.source, AudioSource::File("music.mp3".to_string()));
+        assert!((theme.start - 1.5).abs() < 1e-5);
+        assert_eq!(theme.duration, Some(10.0));
+        assert!((theme.volume - 0.5).abs() < 1e-5);
+        assert!((theme.pan - 0.35).abs() < 1e-5);
+        assert!((theme.fade_in - 0.5).abs() < 1e-5);
+        assert!((theme.fade_out - 1.0).abs() < 1e-5);
+        assert!(theme.loop_audio);
+
+        let sfx = &res.scene.audio_tracks[2];
+        assert_eq!(sfx.source, AudioSource::Synth("horror_sting".to_string()));
+        assert!((sfx.start - 4.2).abs() < 1e-5);
+
+        // Upsert by name updates cleanly without duplicates
+        let res2 = eval_into_scene(
+            &mut scene,
+            "audio bgm src=\"drone_v2.wav\" vol=0.75 loop=false",
+            &EvalOptions::default(),
+        )
+        .expect("audio upsert should succeed");
+        assert_eq!(res2.scene.audio_tracks.len(), 3);
+        let bgm2 = res2
+            .scene
+            .audio_tracks
+            .iter()
+            .find(|t| t.name == "bgm")
+            .unwrap();
+        assert_eq!(bgm2.source, AudioSource::File("drone_v2.wav".to_string()));
+        assert!((bgm2.volume - 0.75).abs() < 1e-5);
+        assert!(!bgm2.loop_audio);
+
+        // Missing synth= and file= must error with line number
+        let err = eval_script("a = box(1,1,1)\naudio broken volume=0.5\n", &EvalOptions::default())
+            .expect_err("audio without synth or file should fail");
+        assert!(err.contains("Line 2"), "got error: {err}");
+
+        // Both synth= and file= must error with line number
+        let err_both = eval_script(
+            "audio conflict synth=\"rain\" file=\"rain.wav\"\n",
+            &EvalOptions::default(),
+        )
+        .expect_err("audio with both synth and file should fail");
+        assert!(err_both.contains("Line 1"), "got error: {err_both}");
     }
 }

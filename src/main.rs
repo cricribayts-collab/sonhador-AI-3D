@@ -20,7 +20,7 @@ fn main() {
         return;
     }
     if args[0] == "-V" || args[0] == "--version" || args[0] == "version" {
-        println!("sonhador 0.1.0");
+        println!("sonhador 0.3.0");
         return;
     }
 
@@ -30,6 +30,7 @@ fn main() {
         "render" => cmd_render(&args[1..]),
         "storyboard" => cmd_storyboard(&args[1..]),
         "animate" => cmd_animate(&args[1..]),
+        "audio" => cmd_audio(&args[1..]),
         "draw" => cmd_draw(&args[1..]),
         "export" => cmd_export(&args[1..]),
         "preview" => cmd_preview(&args[1..]),
@@ -52,7 +53,7 @@ fn main() {
 
 fn print_help() {
     println!(
-        r#"Sonhador 0.1.0 — Motor 3D e de Animação ultraleve em Rust para Agentes de IA
+        r#"Sonhador 0.3.0 — Motor 3D e de Animação ultraleve em Rust para Agentes de IA
 
 USO:
   sonhador <comando> [opções]
@@ -65,6 +66,7 @@ COMANDOS:
       --quad <arquivo.png>            Renderiza preview estúdio 4-vistas
       --storyboard <arquivo.png>      Renderiza grade de quadros da animação para revisão por IA
       --video <arquivo.mp4|gif|webm>  Renderiza vídeo completo via FFmpeg
+      --audio <arquivo.wav>           Exporta mix de áudio da cena em WAV
       --draw <arquivo.svg>            Gera blueprint técnico 2D com trajetórias
       --time <seg>                    Instante de tempo para render/export estático (padrão: 0.0)
       --width <px> --height <px>      Resolução de render (padrão: 640x480)
@@ -81,6 +83,7 @@ COMANDOS:
   render <script.sonh> --out <img.png> [--time 0.0] [--quad] [--width 640] [--height 480] [--ssaa 1] [--wireframe]
   storyboard <script.sonh> --out <grid.png> [--frames 9] [--cols 3] [--tile-width 320] [--tile-height 240]
   animate <script.sonh> --out <video.mp4|gif|webm> [--width 640] [--height 480] [--fps 24] [--ssaa 1]
+  audio <script.sonh> --out <mix.wav> Exporta mix de áudio (synth/arquivos) em WAV
   draw <script.sonh> --out <blueprint.svg> [--time 0.0]
   export <script.sonh> --out <modelo.glb|obj|stl|svg> [--time 0.0]
   preview <script.sonh> [--port 8765] Abre viewer 3D interativo com linha do tempo no navegador
@@ -140,6 +143,7 @@ fn takes_value(flag: &str) -> bool {
             | "--quad"
             | "--storyboard"
             | "--video"
+            | "--audio"
             | "--draw"
             | "--time"
             | "--width"
@@ -248,6 +252,15 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     if let Some(vid_out) = get_opt(args, "--video") {
         let fps = get_opt(args, "--fps").and_then(|s| s.parse::<u32>().ok());
         render_video_ffmpeg(&res.scene, Path::new(&vid_out), &cfg, fps)?;
+    }
+    if let Some(audio_out) = get_opt(args, "--audio") {
+        let exported = sonhador::audio::export_scene_audio_wav(&res.scene, Path::new(&audio_out))?;
+        if !exported && !has_flag(args, "--json") {
+            eprintln!(
+                "Aviso: cena não possui trilhas de áudio; '{}' não foi gerado.",
+                audio_out
+            );
+        }
     }
     if let Some(draw_out) = get_opt(args, "--draw") {
         export_svg_blueprint(&res.scene, time, Path::new(&draw_out))?;
@@ -442,6 +455,25 @@ fn cmd_animate(args: &[String]) -> Result<(), String> {
         cfg.height,
         t0.elapsed().as_secs_f64()
     );
+    Ok(())
+}
+
+fn cmd_audio(args: &[String]) -> Result<(), String> {
+    let t0 = Instant::now();
+    let (src, _) = load_source(args)?;
+    let out = get_opt(args, "--out").ok_or_else(|| "Informe --out <mix.wav>".to_string())?;
+    let res = eval_script(&src, &EvalOptions { strict: false })?;
+    let exported = sonhador::audio::export_scene_audio_wav(&res.scene, Path::new(&out))?;
+    if exported {
+        println!(
+            "Áudio '{}' ({} trilhas) exportado em {:.1} ms",
+            out,
+            res.scene.audio_tracks.len(),
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+    } else {
+        println!("Cena não possui trilhas de áudio; nenhum arquivo gerado.");
+    }
     Ok(())
 }
 

@@ -116,10 +116,10 @@ pub fn make_sphere(radius: f32, segments: u32) -> Mesh {
             let c = (r + 1) * stride + s + 1;
             let d = (r + 1) * stride + s;
             if r != 0 {
-                m.push_tri(a, c, b);
+                m.push_tri(a, b, c);
             }
             if r != rings - 1 {
-                m.push_tri(a, d, c);
+                m.push_tri(a, c, d);
             }
         }
     }
